@@ -1,0 +1,36 @@
+// atto-consensus: Atto contract fixture — NOT_EXECUTED.
+//
+// The org language policy (README.md) names Rust and Atto as the only
+// implementation and testing languages. tests/model.rs carries the Rust
+// contract model; this file mirrors the same rules in Atto. The Atto
+// backend for this repo has not been verified yet, so every case here is
+// NOT_EXECUTED until a backend lands and this file actually runs. Skipped
+// cases never count as passing.
+use namespace consensus;
+
+// Positive: a commit needs a majority — strict majority of the
+// membership, never a plurality.
+pub fnc majority(int members) -> int {
+  return members / 2 + 1;
+}
+
+pub fnc commits(int votes, int members) -> bool {
+  return votes >= majority(members);
+}
+
+// Negative: quorum loss blocks new commits without blocking reads.
+// A minority may read forever; it may not commit.
+pub fnc may_commit(int votes, int members) -> bool {
+  return votes >= majority(members);
+}
+
+// Positive: a stale leader is fenced by epoch. Only a strictly newer
+// epoch takes over; an epoch never regresses.
+pub fnc epoch_advances(int current, int next) -> bool {
+  return next > current;
+}
+
+// Negative: a committed entry never un-commits, whatever arrives later.
+pub fnc stays_committed(int was_committed) -> bool {
+  return was_committed == 1;
+}
