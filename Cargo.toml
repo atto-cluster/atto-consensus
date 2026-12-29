@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+atto-transport = { git = "https://github.com/atto-cluster/atto-transport.git", rev = "779fab33adaf615fc039b0c84bc7a39c4509806a" }
+atto-wire = { git = "https://github.com/atto-cluster/atto-wire.git", rev = "aab6ab0dd1571da40d1ad1b95183947416786fa3" }
+
 raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }
 protobuf = "2.28"
 slog = "2"
@@ -13,3 +16,5 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 time = "=0.3.44"
 
+
+rcgen="0.13"
