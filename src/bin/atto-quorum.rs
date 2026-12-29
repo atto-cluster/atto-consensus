@@ -1,5 +1,7 @@
 //! Five fixed voting identities. Counter state is reconstructed exclusively
 //! from committed entries in the local persistent Raft log.
+#[path = "../decision.rs"]
+mod decision;
 use atto_consensus::{Message, Result, Voter};
 use atto_transport::{connect, Listener};
 use atto_wire::{Frame, Kind};
@@ -164,20 +166,14 @@ impl Counter {
                 }
                 let id = u64::from_be_bytes(data[..8].try_into()?);
                 let value = u64::from_be_bytes(data[8..].try_into()?);
-                if let std::collections::btree_map::Entry::Vacant(e) = self.seen.entry(id) {
-                    let Some(sum) = self.total.checked_add(value) else {
-                        pending.remove(&idx);
-                        continue;
-                    };
-                    self.total = sum;
-                    e.insert(value);
+                let (next, result) =
+                    decision::apply(self.total, self.seen.get(&id).copied(), value);
+                if result == decision::Effect::New {
+                    self.seen.insert(id, value);
+                    self.total = next;
                 }
                 if let Some(p) = pending.remove(&idx) {
-                    if p.term == v.term()
-                        && p.id == id
-                        && p.value == value
-                        && self.seen.get(&id) == Some(&value)
-                    {
+                    if decision::confirm(result, (p.term, p.id, p.value), (v.term(), id, value)) {
                         let _ = p.reply.try_send(Kind::Processed);
                     }
                 }

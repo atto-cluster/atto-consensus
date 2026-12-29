@@ -1,0 +1,15 @@
+name: Prove replicated counter decisions
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo install --locked kani-verifier --version 0.69.0
+      - run: cargo kani setup
+      - run: kani src/decision.rs

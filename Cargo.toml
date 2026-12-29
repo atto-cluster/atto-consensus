@@ -21,3 +21,6 @@ rcgen="0.13"
 
 [features]
 guest-check = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
