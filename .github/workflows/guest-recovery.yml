@@ -1,0 +1,27 @@
+name: Atto guest recovery
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.rust
+          ref: 0a44c269524eb2c6b2ddd3eff62da7ff56e3b9bb
+          path: rust
+          persist-credentials: false
+      - run: cargo build --locked --manifest-path rust/Cargo.toml --bin attoc-rust
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.cranelift
+          ref: a868be2efd6c2417f65eab93c2e9d3e47e3bea7e
+          path: cranelift
+          persist-credentials: false
+      - run: cargo build --locked --manifest-path cranelift/Cargo.toml --bin attoc-cranelift
+      - run: cargo test --features guest-check --test network -- --nocapture

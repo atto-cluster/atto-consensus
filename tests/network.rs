@@ -1,8 +1,5 @@
-use atto_transport::{
-    connect,
-    proxy::{Identity, Proxy},
-};
-use atto_wire::Kind;
+use atto_transport::{connect, proxy::Identity};
+
 use std::{
     fs,
     io::Read,
@@ -150,30 +147,19 @@ fn quorum_restart() {
         }
         Some(data)
     };
-    let leader = |nodes: &[Option<Node>], term: u64| {
-        wait("election", || {
-            (0..5).filter(|&i| nodes[i].is_some()).find_map(|i| {
-                let s = status(i)?;
-                (s[0] == 1 && s[1] > term).then_some((i, s[1]))
-            })
-        })
-    };
-    let mut proxy = Proxy::new(
-        3,
-        2,
+    let mut proxy = atto_consensus::client::CounterProxy::new(
+        peers.clone().try_into().unwrap(),
+        Identity {
+            ca: ca.der().to_vec(),
+            leaf: ids[5].0.clone(),
+            key: ids[5].1.clone(),
+        },
         Identity {
             ca: ca.der().to_vec(),
             leaf: ids[6].0.clone(),
             key: ids[6].1.clone(),
         },
     );
-    let install = |p: &mut Proxy, i: usize, t: u64| {
-        assert!(p.install(
-            t,
-            i as u64 + 1,
-            vec![(peers[i], format!("voter-{}.test", i + 1))]
-        ))
-    };
     let all = |expected| {
         wait("convergence", || {
             (0..5)
@@ -181,24 +167,17 @@ fn quorum_restart() {
                 .then_some(())
         })
     };
-    let (first, t) = leader(&nodes, 0);
-    install(&mut proxy, first, t);
-    assert_eq!(
-        proxy.send(1, 1, 10u64.to_be_bytes().to_vec()),
-        Ok(Kind::Processed)
-    );
+    let delta = producer();
+    assert_eq!(delta, 10);
+    let (first, t) = proxy.increment(1, delta, Duration::from_secs(20)).unwrap();
+    let first = first as usize - 1;
     all(10);
     nodes[first] = None;
-    let (second, t2) = leader(&nodes, t);
-    install(&mut proxy, second, t2);
-    assert_eq!(
-        proxy.send(1, 1, 10u64.to_be_bytes().to_vec()),
-        Ok(Kind::Processed)
-    );
-    assert_eq!(
-        proxy.send(1, 2, 20u64.to_be_bytes().to_vec()),
-        Ok(Kind::Processed)
-    );
+    let (second, t2) = proxy.increment(1, delta, Duration::from_secs(20)).unwrap();
+    let second = second as usize - 1;
+    assert_ne!(first, second);
+    assert!(t2 > t);
+    proxy.increment(2, 20, Duration::from_secs(15)).unwrap();
     nodes[first] = launch(first);
     all(30);
     println!(
@@ -212,10 +191,7 @@ fn quorum_restart() {
     for &i in &cut {
         nodes[i] = None;
     }
-    assert_ne!(
-        proxy.send(1, 3, 40u64.to_be_bytes().to_vec()),
-        Ok(Kind::Processed)
-    );
+    assert!(proxy.increment(3, 40, Duration::from_secs(3)).is_err());
     for i in 0..5 {
         if nodes[i].is_some() {
             assert_eq!(status(i).unwrap()[3], 30)
@@ -223,13 +199,43 @@ fn quorum_restart() {
     }
     drop(nodes);
     // A previously uncertain increment may commit after healing. Retry with the same ID.
-    let nodes: Vec<_> = (0..5).map(launch).collect();
-    let (last, t3) = leader(&nodes, t2);
-    install(&mut proxy, last, t3);
-    assert_eq!(
-        proxy.send(1, 3, 40u64.to_be_bytes().to_vec()),
-        Ok(Kind::Processed)
-    );
+    let _restarted: Vec<_> = (0..5).map(launch).collect();
+    let (_, t3) = proxy.increment(3, 40, Duration::from_secs(20)).unwrap();
+    assert!(t3 > t2);
     all(70);
+    consume(status(0).unwrap()[3]);
     println!("full restart, all replicas converged at 70");
+}
+
+#[cfg(not(feature = "guest-check"))]
+fn producer() -> u64 {
+    10
+}
+#[cfg(not(feature = "guest-check"))]
+fn consume(v: u64) {
+    assert_eq!(v, 70)
+}
+#[cfg(feature = "guest-check")]
+fn producer() -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("guest");
+    assert!(Command::new("rust/target/debug/attoc-rust")
+        .args(["compile", "guests/initial.atto", "-o"])
+        .arg(&output)
+        .status()
+        .unwrap()
+        .success());
+    let r = Command::new(output).output().unwrap();
+    assert!(r.status.success());
+    u64::from_le_bytes(r.stdout.try_into().unwrap())
+}
+#[cfg(feature = "guest-check")]
+fn consume(total: u64) {
+    let r = Command::new("cranelift/target/debug/attoc-cranelift")
+        .args(["run", "guests/resume.atto", &total.to_string()])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(String::from_utf8(r.stdout).unwrap().trim(), "71");
+    println!("native Atto AOT -> replicated counter -> recovered {total} -> Cranelift 71");
 }
