@@ -178,3 +178,5 @@ impl Voter {
         Ok(out)
     }
 }
+
+pub mod client;

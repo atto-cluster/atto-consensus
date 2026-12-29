@@ -1,0 +1,106 @@
+//! Stable counter reference. Retrying uncertain writes is safe only because
+//! this specific state machine deduplicates the identical delivery ID/value.
+use atto_transport::{
+    connect,
+    proxy::{Failure, Identity, Proxy},
+};
+use atto_wire::Kind;
+use std::{
+    io::Read,
+    net::SocketAddr,
+    thread,
+    time::{Duration, Instant},
+};
+pub struct CounterProxy {
+    peers: [SocketAddr; 5],
+    monitor: Identity,
+    binding: Proxy,
+    route: Option<(u64, u64)>,
+}
+impl CounterProxy {
+    pub fn new(peers: [SocketAddr; 5], monitor: Identity, client: Identity) -> Self {
+        Self {
+            peers,
+            monitor,
+            binding: Proxy::new(3, 2, client),
+            route: None,
+        }
+    }
+    fn observe(&self, i: usize) -> Option<(u64, u64)> {
+        let id = i as u64 + 1;
+        let mut io = connect(
+            self.peers[i],
+            format!("voter-{id}.test"),
+            self.monitor.ca.clone(),
+            self.monitor.leaf.clone(),
+            self.monitor.key.clone(),
+        )
+        .ok()?;
+        let mut data = [0u8; 32];
+        io.read_exact(&mut data).ok()?;
+        let leader = u64::from_be_bytes(data[..8].try_into().ok()?);
+        let term = u64::from_be_bytes(data[8..16].try_into().ok()?);
+        (leader == 1 && term != 0).then_some((id, term))
+    }
+    fn refresh(&mut self) -> bool {
+        let Some((id, t)) = (0..5).filter_map(|i| self.observe(i)).max_by_key(|p| p.1) else {
+            return false;
+        };
+        if self.route == Some((id, t)) {
+            return true;
+        }
+        if !self.binding.install(
+            t,
+            id,
+            vec![(self.peers[id as usize - 1], format!("voter-{id}.test"))],
+        ) {
+            return false;
+        }
+        self.route = Some((id, t));
+        true
+    }
+    /// Return the acknowledging voter and term. The budget limits the retry loop.
+    /// A blocking transport operation already started may finish later.
+    pub fn increment(
+        &mut self,
+        delivery: u64,
+        delta: u64,
+        budget: Duration,
+    ) -> Result<(u64, u64), Failure> {
+        if delivery == 0 {
+            return Err(Failure::Invalid);
+        }
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(25);
+        let mut uncertain = false;
+        let mut ready = self.route.is_some();
+        while start.elapsed() < budget {
+            if !ready {
+                ready = self.refresh()
+            }
+            if ready && start.elapsed() < budget {
+                match self.binding.send(1, delivery, delta.to_be_bytes().to_vec()) {
+                    Ok(Kind::Processed) => return Ok(self.route.unwrap()),
+                    Ok(Kind::Full) => {}
+                    Ok(Kind::Stale) => {
+                        self.route = None;
+                        ready = false
+                    }
+                    Err(Failure::Invalid) => return Err(Failure::Invalid),
+                    Err(Failure::Unavailable) => ready = false,
+                    _ => {
+                        uncertain = true;
+                        ready = false
+                    }
+                }
+            }
+            thread::sleep(delay.min(budget.saturating_sub(start.elapsed())));
+            delay = (delay * 2).min(Duration::from_millis(300));
+        }
+        Err(if uncertain {
+            Failure::Uncertain
+        } else {
+            Failure::Unavailable
+        })
+    }
+}
