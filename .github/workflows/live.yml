@@ -11,3 +11,13 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --all-targets -- --nocapture
+      - run: cargo build --bin atto-quorum
+      - run: cp target/debug/atto-quorum image/
+      - run: docker build -t atto-quorum:ci image
+      - run: docker network create --subnet 172.29.156.0/24 atto-raft
+      - name: Five isolated network namespaces and five private databases
+        env:
+          ATTO_BRIDGE: atto-raft
+        run: cargo test --test network -- --nocapture
+      - if: always()
+        run: docker network rm atto-raft

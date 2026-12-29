@@ -70,6 +70,15 @@ impl Voter {
             failed: false,
         })
     }
+    pub fn term(&self) -> u64 {
+        self.node.raft.term
+    }
+    pub fn last_index(&self) -> u64 {
+        self.node.raft.raft_log.last_index()
+    }
+    pub fn unreachable(&mut self, peer: u64) {
+        self.node.report_unreachable(peer);
+    }
     pub fn tick(&mut self) {
         self.node.tick();
     }
