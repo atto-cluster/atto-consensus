@@ -19,5 +19,10 @@ jobs:
         env:
           ATTO_BRIDGE: atto-raft
         run: cargo test --test network -- --nocapture
+      - name: Mix native and OCI voters and disconnect two live follower networks
+        env:
+          ATTO_BRIDGE: atto-raft
+          ATTO_MIXED: "1"
+        run: cargo test --test network -- --nocapture
       - if: always()
         run: docker network rm atto-raft
