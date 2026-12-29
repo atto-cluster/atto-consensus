@@ -3,3 +3,13 @@ name = "atto-consensus"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[dependencies]
+raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }
+protobuf = "2.28"
+slog = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+[dev-dependencies]
+tempfile = "3"
+time = "=0.3.44"
+
