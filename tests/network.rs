@@ -22,9 +22,15 @@ impl Drop for Node {
         let _ = self.child.wait();
     }
 }
+fn mixed() -> bool {
+    std::env::var_os("ATTO_MIXED").is_some()
+}
+fn native(id: usize) -> bool {
+    mixed() && id <= 2
+}
 fn start(dir: &Path, id: usize, addr: SocketAddr) -> Node {
     let mut container = None;
-    let mut cmd = if let Ok(net) = std::env::var("ATTO_BRIDGE") {
+    let mut cmd = if let Some(net) = std::env::var("ATTO_BRIDGE").ok().filter(|_| !native(id)) {
         let name = format!("{net}-{id}");
         let mut c = Command::new("docker");
         #[cfg(unix)]
@@ -92,6 +98,9 @@ fn quorum_restart() {
         (cert.der().to_vec(), k.serialize_der())
     };
 
+    if mixed() {
+        assert!(std::env::var_os("ATTO_BRIDGE").is_some());
+    }
     let ids: Vec<_> = (1..=7).map(|i| leaf(&format!("voter-{i}.test"))).collect();
     let root = tempfile::tempdir().unwrap();
     let held: Vec<_> = (0..5)
@@ -102,7 +111,11 @@ fn quorum_restart() {
         .enumerate()
         .map(|(i, l)| {
             if std::env::var_os("ATTO_BRIDGE").is_some() {
-                format!("172.29.156.{}:7400", 11 + i).parse().unwrap()
+                if native(i + 1) {
+                    format!("172.29.156.1:{}", 17401 + i).parse().unwrap()
+                } else {
+                    format!("172.29.156.{}:7400", 11 + i).parse().unwrap()
+                }
             } else {
                 l.local_addr().unwrap()
             }
@@ -204,7 +217,50 @@ fn quorum_restart() {
     assert!(t3 > t2);
     all(70);
     consume(status(0).unwrap()[3]);
-    println!("full restart, all replicas converged at 70");
+    if mixed() {
+        let net = std::env::var("ATTO_BRIDGE").unwrap();
+        let (leader, _) = proxy.increment(3, 40, Duration::from_secs(20)).unwrap();
+        let isolated: Vec<_> = (2..5)
+            .filter(|&i| i + 1 != leader as usize)
+            .take(2)
+            .collect();
+        assert_eq!(isolated.len(), 2);
+        let container = |i: usize| {
+            _restarted[i]
+                .as_ref()
+                .unwrap()
+                .container
+                .as_deref()
+                .unwrap()
+        };
+        for &i in &isolated {
+            assert!(Command::new("docker")
+                .args(["network", "disconnect", &net, container(i)])
+                .status()
+                .unwrap()
+                .success());
+        }
+        proxy.increment(4, 11, Duration::from_secs(20)).unwrap();
+        for &i in &isolated {
+            assert!(Command::new("docker")
+                .args([
+                    "network",
+                    "connect",
+                    "--ip",
+                    &peers[i].ip().to_string(),
+                    &net,
+                    container(i)
+                ])
+                .status()
+                .unwrap()
+                .success());
+        }
+        all(81);
+        println!("two live OCI followers disconnected, three voters committed, five replicas converged at 81");
+    }
+    if !mixed() {
+        println!("full restart, all replicas converged at 70");
+    }
 }
 
 #[cfg(not(feature = "guest-check"))]
