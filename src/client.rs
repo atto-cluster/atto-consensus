@@ -1,6 +1,7 @@
 //! Stable counter reference. Retrying uncertain writes is safe only because
 //! this specific state machine deduplicates the identical delivery ID/value.
 use atto_transport::{
+    pipeline::{Pipeline, Kind as Receipt},
     connect,
     proxy::{Failure, Identity, Proxy, CreditProxy, ActorPool},
 };
@@ -143,12 +144,19 @@ impl CounterProxy {
 
 /// A stable proxy to one shard. Sequence numbers are scoped to each actor.
 /// Resolve any uncertain outcome before issuing the next sequence on that actor.
-pub struct ActorProxy(CounterProxy);
+pub struct ActorProxy(CounterProxy, Identity, Option<((u64, u64), Pipeline)>);
+
+fn copy_identity(id: &Identity) -> Identity {
+    Identity { ca: id.ca.clone(), leaf: id.leaf.clone(), key: id.key.clone() }
+}
+
+type Delivery = (u64, u64, u64);
+type Acknowledgement = Result<(u64, u64), Failure>;
 
 impl ActorProxy {
     pub fn new(peers: [SocketAddr; 5], monitor: Identity, client: Identity) -> Self {
-        let pool = ActorPool::new((4..=263).collect(), 2, 3, client).expect("static shard bindings");
-        Self(CounterProxy { peers, monitor, binding: Binding::Shard(pool), route: None })
+        let pool = ActorPool::new((4..=263).collect(), 2, 3, copy_identity(&client)).expect("static shard bindings");
+        Self(CounterProxy { peers, monitor, binding: Binding::Shard(pool), route: None }, client, None)
     }
 
     pub fn send(&mut self, actor: u64, sequence: u64, message: u64, budget: Duration)
@@ -173,5 +181,103 @@ impl PairedProxy {
     {
         let group = atto_registry::layout::Layout::paired().group(actor).ok_or(Failure::Invalid)?;
         self.routes[group as usize].send(actor, seq, value, budget)
+    }
+}
+
+impl ActorProxy {
+    fn flight(&mut self, mut work: Vec<(usize, Delivery)>, start: Instant,
+              budget: Duration, deadline: u64) -> Vec<(usize, Acknowledgement)> {
+        let mut done = Vec::new();
+        let mut uncertain = [false; 16];
+        let mut pause = Duration::from_millis(25);
+        while !work.is_empty() && start.elapsed() < budget {
+            if self.0.route.is_none() { self.0.refresh(); }
+            if let Some(route) = self.0.route {
+                if self.2.as_ref().map(|s| s.0) != Some(route) {
+                    self.2 = Pipeline::open(self.0.peers[route.0 as usize - 1],
+                        copy_identity(&self.1), route.0, route.1).ok().map(|p| (route, p));
+                }
+                if start.elapsed() >= budget { break; }
+                let deliveries: Vec<_> = work.iter().map(|x| x.1).collect();
+                let reply = self.2.as_mut().ok_or(Failure::Unavailable)
+                    .and_then(|s| s.1.send(&deliveries, deadline));
+                match reply {
+                    Ok(results) => {
+                        let mut retry = Vec::new();
+                        for ((index, item), result) in work.into_iter().zip(results) {
+                            match result {
+                                Receipt::Processed => done.push((index, Ok(route))),
+                                Receipt::Full => retry.push((index, item)),
+                                _ => {
+                                    self.0.route = None;
+                                    self.2 = None;
+                                    retry.push((index, item));
+                                }
+                            }
+                        }
+                        work = retry;
+                    }
+                    Err(error) => {
+                        if error == Failure::Uncertain {
+                            for &(index, _) in &work { uncertain[index] = true; }
+                        }
+                        self.0.route = None;
+                        self.2 = None;
+                    }
+                }
+            }
+            if !work.is_empty() {
+                thread::sleep(pause.min(budget.saturating_sub(start.elapsed())));
+                pause = (pause * 2).min(Duration::from_millis(300));
+            }
+        }
+        for (index, _) in work {
+            done.push((index, Err(if uncertain[index] { Failure::Uncertain }
+                else { Failure::Unavailable })));
+        }
+        done
+    }
+}
+
+impl PairedProxy {
+    /// Send 1..=16 distinct actors concurrently across both groups.
+    /// Validate the entire input before I/O. Each result is independent,
+    /// returned in caller order. Resolve uncertain deliveries before advancing
+    /// that actor. The retry budget cannot cancel a blocking connection.
+    pub fn send_batch(&mut self, items: &[Delivery], budget: Duration)
+        -> Result<Vec<Acknowledgement>, Failure>
+    {
+        if !(1..=16).contains(&items.len()) { return Err(Failure::Invalid); }
+        let start = Instant::now();
+        let end = SystemTime::now().checked_add(budget).ok_or(Failure::Invalid)?;
+        let deadline = u64::try_from(end.duration_since(UNIX_EPOCH)
+            .map_err(|_| Failure::Invalid)?.as_millis()).map_err(|_| Failure::Invalid)?;
+        let mut groups = [Vec::new(), Vec::new()];
+        for (i, &(id, seq, value)) in items.iter().enumerate() {
+            if !(4..=263).contains(&id) || seq == 0 || items[..i].iter().any(|x| x.0 == id) {
+                return Err(Failure::Invalid);
+            }
+            let group = atto_registry::layout::Layout::paired().group(id).ok_or(Failure::Invalid)?;
+            groups[group as usize].push((i, (id, seq, value)));
+        }
+        let [a, b] = &mut self.routes;
+        let [left, right] = groups;
+        let mut replies = Vec::new();
+        if left.is_empty() {
+            replies.extend(b.flight(right, start, budget, deadline));
+        } else if right.is_empty() {
+            replies.extend(a.flight(left, start, budget, deadline));
+        } else {
+            thread::scope(|scope| {
+                let worker = thread::Builder::new()
+                    .spawn_scoped(scope, || a.flight(left, start, budget, deadline))
+                    .map_err(|_| Failure::Unavailable)?;
+                replies.extend(b.flight(right, start, budget, deadline));
+                replies.extend(worker.join().map_err(|_| Failure::Uncertain)?);
+                Ok::<(), Failure>(())
+            })?;
+        }
+        replies.sort_by_key(|p| p.0);
+        Ok(replies.into_iter().map(|p| p.1).collect())
     }
 }
