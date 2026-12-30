@@ -1,88 +1,8 @@
 use atto_transport::{connect, proxy::Identity};
-
-use std::{
-    fs,
-    io::Read,
-    net::{SocketAddr, TcpListener},
-    path::Path,
-    process::{Child, Command},
-    thread,
-    time::{Duration, Instant},
-};
-struct Node {
-    child: Child,
-    container: Option<String>,
-}
-impl Drop for Node {
-    fn drop(&mut self) {
-        if let Some(name) = &self.container {
-            let _ = Command::new("docker").args(["rm", "-f", name]).status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-fn mixed() -> bool {
-    std::env::var_os("ATTO_MIXED").is_some()
-}
-fn native(id: usize) -> bool {
-    mixed() && id <= 2
-}
-fn start(dir: &Path, id: usize, addr: SocketAddr) -> Node {
-    let mut container = None;
-    let mut cmd = if let Some(net) = std::env::var("ATTO_BRIDGE").ok().filter(|_| !native(id)) {
-        let name = format!("{net}-{id}");
-        let mut c = Command::new("docker");
-        #[cfg(unix)]
-        let user = {
-            use std::os::unix::fs::MetadataExt;
-            let m = dir.metadata().unwrap();
-            format!("{}:{}", m.uid(), m.gid())
-        };
-        #[cfg(not(unix))]
-        let user = "65532:65532".to_string();
-        c.args([
-            "run",
-            "--rm",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--user",
-            &user,
-            "--name",
-            &name,
-            "--network",
-            &net,
-            "--ip",
-            &addr.ip().to_string(),
-            "-v",
-            &format!("{}:/data", dir.display()),
-            "-w",
-            "/data",
-            "atto-quorum:ci",
-        ]);
-        container = Some(name);
-        c
-    } else {
-        Command::new(env!("CARGO_BIN_EXE_atto-quorum"))
-    };
-    let child = cmd.arg(id.to_string()).current_dir(dir).spawn().unwrap();
-    println!(
-        "voter={id} addr={addr} pid={} container={container:?}",
-        child.id()
-    );
-    Node { child, container }
-}
-fn wait<T>(reason: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let t = Instant::now();
-    loop {
-        if let Some(x) = check() {
-            return x;
-        }
-        assert!(t.elapsed() < Duration::from_secs(25), "timeout: {reason}");
-        thread::sleep(Duration::from_millis(100));
-    }
-}
+use std::{fs, io::Read, net::{SocketAddr, TcpListener}, process::Command, time::Duration};
+#[path = "support/process.rs"]
+mod process;
+use process::{start, native, mixed, wait};
 #[test]
 fn quorum_restart() {
     use rcgen::*;
@@ -141,7 +61,7 @@ fn quorum_restart() {
         .unwrap();
     }
     drop(held);
-    let launch = |i: usize| Some(start(&path(i), i + 1, peers[i]));
+    let launch = |i: usize| Some(start(&path(i), i + 1, peers[i], false));
     let mut nodes: Vec<_> = (0..5).map(launch).collect();
     let status = |i: usize| -> Option<[u64; 8]> {
         let mut conn = connect(

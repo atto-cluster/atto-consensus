@@ -1,0 +1,133 @@
+#[path = "support/process.rs"]
+mod process;
+use process::{native, start, wait};
+use atto_consensus::client::{ActorProxy, PairedProxy};
+use atto_transport::{connect, proxy::{ActorPool, Identity}};
+use std::{fs, io::{Read, Write}, net::{SocketAddr, TcpListener}, path::Path, time::Duration};
+
+struct Group {
+    peers: [SocketAddr; 5],
+    ca: Vec<u8>,
+    ids: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Group {
+    fn new(root: &Path, group: usize, held: &mut Vec<TcpListener>) -> Self {
+        use rcgen::*;
+        let mut p = CertificateParams::default();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let ca = p.self_signed(&key).unwrap();
+        let ids: Vec<_> = (1..=8).map(|id| {
+            let k = KeyPair::generate().unwrap();
+            let name = format!("voter-{id}.test");
+            let mut p = CertificateParams::new(vec![name.clone()]).unwrap();
+            p.distinguished_name.push(DnType::CommonName, name);
+            (p.signed_by(&k, &ca, &key).unwrap().der().to_vec(), k.serialize_der())
+        }).collect();
+        let peers: [SocketAddr; 5] = std::array::from_fn(|i| {
+            if std::env::var_os("ATTO_BRIDGE").is_some() {
+                if native(i+1) {
+                    format!("172.29.156.1:{}", 17601 + i + group*10).parse().unwrap()
+                } else {
+                    format!("172.29.156.{}:{}", i+11, 7500 + group).parse().unwrap()
+                }
+            } else {
+                let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap();
+                held.push(socket);
+                addr
+            }
+        });
+        for i in 0..5 {
+            let dir = root.join(i.to_string()).join(format!("group-{group}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("ca.der"), ca.der()).unwrap();
+            fs::write(dir.join("key.der"), &ids[i].1).unwrap();
+            for (j, (cert, _)) in ids.iter().enumerate() {
+                fs::write(dir.join(format!("{}.der", j+1)), cert).unwrap();
+            }
+            fs::write(dir.join("peers"), peers.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        }
+        Self { peers, ca: ca.der().to_vec(), ids }
+    }
+
+    fn identity(&self, role: usize) -> Identity {
+        Identity { ca: self.ca.clone(), leaf: self.ids[role-1].0.clone(), key: self.ids[role-1].1.clone() }
+    }
+
+    fn proxy(&self) -> ActorProxy {
+        ActorProxy::new(self.peers, self.identity(6), self.identity(7))
+    }
+
+    fn status(&self, i: usize) -> Option<[u64; 8]> {
+        let m = self.identity(6);
+        let mut io = connect(self.peers[i], format!("voter-{}.test", i+1), m.ca, m.leaf, m.key).ok()?;
+        let mut result = [0; 8];
+        for v in &mut result {
+            let mut buf = [0; 8];
+            io.read_exact(&mut buf).ok()?;
+            *v = u64::from_be_bytes(buf);
+        }
+        Some(result)
+    }
+
+    fn transfer(&self, leader: u64, term: u64, target: u64) -> bool {
+        let m = self.identity(8);
+        let mut io = connect(self.peers[leader as usize-1], format!("voter-{leader}.test"), m.ca, m.leaf, m.key).unwrap();
+        io.write_all(&term.to_be_bytes()).unwrap();
+        io.write_all(&target.to_be_bytes()).unwrap();
+        io.flush().unwrap();
+        let mut ack = [0];
+        io.read_exact(&mut ack).unwrap();
+        ack == [1]
+    }
+}
+
+#[test]
+fn paired_groups_move_and_recover_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut held = vec![];
+    let a = Group::new(dir.path(), 0, &mut held);
+    let b = Group::new(dir.path(), 1, &mut held);
+    drop(held);
+    let launch = |i: usize| Some(start(&dir.path().join(i.to_string()), i+1, a.peers[i], true));
+    let mut nodes: Vec<_> = (0..5).map(launch).collect();
+    let mut proxy = PairedProxy::new([a.proxy(), b.proxy()]);
+    let budget = Duration::from_secs(25);
+    let (old, epoch) = proxy.send(6, 1, 10, budget).unwrap();
+    let stable = proxy.send(7, 1, 10, budget).unwrap();
+    let target = (1..=5).find(|&n| n != old && n != stable.0).unwrap();
+    let mut misrouted = ActorPool::new(vec![7], 2, 3, a.identity(7)).unwrap();
+    assert!(misrouted.install(epoch, old, vec![(a.peers[old as usize-1], format!("voter-{old}.test"))]));
+    assert_eq!(misrouted.send(7, 1, 99, u64::MAX), Ok(wire_legacy::Kind::Stale));
+    assert!(!a.transfer(old, epoch - 1, target));
+    assert!(a.transfer(old, epoch, target));
+    assert_eq!(proxy.send(7, 2, 3, budget).unwrap(), stable);
+    let moved = proxy.send(6, 1, 10, budget).unwrap();
+    assert_eq!(moved.0, target);
+    assert!(moved.1 > epoch);
+    assert_eq!(proxy.send(6, 2, 5, budget).unwrap(), moved);
+    println!("transferred group 0 {old}/{epoch} -> {moved:?}, group 1 stayed {stable:?}");
+    let lost = target as usize - 1;
+    nodes[lost] = None;
+    assert_eq!(proxy.send(7, 3, 8, budget).unwrap(), stable);
+    let elected = proxy.send(6, 2, 5, budget).unwrap();
+    assert_ne!(elected.0, target);
+    assert!(elected.1 > moved.1);
+    for seq in 3..=72 { proxy.send(6, seq, 1, budget).unwrap(); }
+    nodes[lost] = launch(lost);
+    let converge = |sum, fold| wait("independent actor states", || {
+        (0..5).all(|i| a.status(i).is_some_and(|s| s[6] == sum && s[7] == 0)
+            && b.status(i).is_some_and(|s| s[6] == 0 && s[7] == fold)).then_some(())
+    });
+    converge(85, 54);
+    drop(nodes);
+    let _cold: Vec<_> = (0..5).map(launch).collect();
+    proxy.send(6, 72, 1, budget).unwrap();
+    proxy.send(7, 3, 8, budget).unwrap();
+    proxy.send(6, 73, 2, budget).unwrap();
+    proxy.send(7, 4, 12, budget).unwrap();
+    converge(87, 120);
+    println!("paired groups recovered sum 87 and fold 120 after controlled transfer, owner death and full restart");
+}

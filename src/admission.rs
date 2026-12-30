@@ -40,6 +40,7 @@ fn submit(
 }
 
 pub fn serve(
+    group: Option<u16>,
     id: u64,
     mut io: impl Read + Write,
     tx: SyncSender<Event>,
@@ -90,6 +91,10 @@ pub fn serve(
             || (!reserve && !inline)
         {
             return Err(invalid());
+        }
+        if group.is_some() && atto_registry::layout::Layout::paired().group(f.actor) != group {
+            reply(&mut io, &f, Kind::Stale)?;
+            continue;
         }
         if f.incarnation != id {
             reply(&mut io, &f, Kind::Stale)?;
