@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 const KEEP: usize = 1024;
 const MAGIC: &[u8] = b"ATTOCTR1";
 
-#[derive(Default)]
 pub struct Counter {
+    pub owner: TermOwner,
     pub applied: u64,
     pub total: u64,
     retired: u64,
@@ -39,7 +39,7 @@ impl Counter {
         if first == 0 || first.checked_add((values.len() / 8 - 1) as u64).is_none() {
             return Err("invalid delivery range");
         }
-        if first <= self.retired {
+        if !decision::admissible(first, (values.len() / 8) as u64, self.retired) {
             return Ok(Effect::Conflict);
         }
         // Validate the entire range before changing any effect.
@@ -81,6 +81,11 @@ impl Counter {
             out.extend(id.to_be_bytes());
             out.extend(value.to_be_bytes());
         }
+        if let Some((node, epoch)) = self.owner.assignment() {
+            out[..8].copy_from_slice(b"ATTOCTR2");
+            out.extend(node.to_be_bytes());
+            out.extend(epoch.to_be_bytes());
+        }
         out.extend(crc32fast::hash(&out).to_be_bytes());
         out
     }
@@ -90,16 +95,28 @@ impl Counter {
     }
 
     pub fn decode(index: u64, bytes: &[u8]) -> Option<Self> {
-        if !(44..=44 + KEEP * 16).contains(&bytes.len()) || !bytes.starts_with(MAGIC)
+        let fenced = bytes.starts_with(b"ATTOCTR2");
+        if !(44..=60 + KEEP * 16).contains(&bytes.len()) || !(fenced || bytes.starts_with(MAGIC))
             || index == 0 || word(&bytes[8..]) != index {
             return None;
         }
         let (data, check) = bytes.split_at(bytes.len() - 4);
         let count = word(&data[32..]);
-        if count > KEEP as u64 || data.len() != 40 + count as usize * 16
+        if count > KEEP as u64 || data.len() != 40 + count as usize * 16 + (if fenced { 16 } else { 0 })
             || crc32fast::hash(data).to_be_bytes() != check {
             return None;
         }
+        let mut owner = TermOwner::new(3);
+        let data = if fenced {
+            let (prefix, route) = data.split_at(data.len() - 16);
+            let node = word(route);
+            if !(1..=5).contains(&node) || !owner.install(node, word(&route[8..])) {
+                return None;
+            }
+            prefix
+        } else {
+            data
+        };
         let total = word(&data[16..]);
         let retired = word(&data[24..]);
         let mut last = retired;
@@ -116,7 +133,7 @@ impl Counter {
         if sum > total || (retired == 0 && sum != total) || (retired != 0 && seen.len() != KEEP) {
             return None;
         }
-        Some(Self { applied: index, total, retired, seen, bounded: true })
+        Some(Self { owner, applied: index, total, retired, seen, bounded: true })
     }
 }
 
@@ -157,4 +174,77 @@ mod tests {
         assert_eq!(c.apply_command(&batch(2, &[3, 8, 4])), Ok(Effect::New));
         assert_eq!(c.total, 15);
     }
+}
+
+use atto_registry::term_owner::TermOwner;
+
+impl Default for Counter {
+    fn default() -> Self {
+        Self {
+            owner: TermOwner::new(3),
+            applied: 0, total: 0, retired: 0, seen: BTreeMap::new(), bounded: false,
+        }
+    }
+}
+
+pub fn assignment(node: u64, term: u64) -> Vec<u8> {
+    let mut out = vec![2];
+    out.extend(node.to_be_bytes());
+    out.extend(term.to_be_bytes());
+    out
+}
+
+pub fn fenced(node: u64, term: u64, id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = assignment(node, term);
+    out[0] = 3;
+    out.push(1);
+    out.extend(id.to_be_bytes());
+    out.extend(payload);
+    out
+}
+
+impl Counter {
+    pub fn committed(&mut self, term: u64, data: &[u8]) -> Result<Effect, &'static str> {
+        if data.len() == 16 || data.first() == Some(&1) {
+            return if self.owner.assignment().is_none() {
+                self.apply_command(data)
+            } else {
+                Ok(Effect::Conflict)
+            };
+        }
+        if data.len() < 17 { return Err("short owner envelope"); }
+        let node = word(&data[1..]);
+        let epoch = word(&data[9..]);
+        if term != epoch || !(1..=5).contains(&node) {
+            return Ok(Effect::Conflict);
+        }
+        match data[0] {
+            2 if data.len() == 17 => {
+                self.owner.install(node, term);
+                Ok(Effect::Conflict) // administrative entries never acknowledge increments
+            }
+            3 if decision::authorized(self.owner.assignment(), node, epoch, term) && data.get(17) == Some(&1)
+                && data.len() >= 34 => self.apply_command(&data[17..]),
+            _ => Ok(Effect::Conflict),
+        }
+    }
+}
+
+#[test]
+fn migration_fences_stale_commands_even_after_a_cold_restore() {
+    let mut c = Counter::default();
+    let first = fenced(1, 7, 1, &10u64.to_be_bytes());
+    assert_eq!(c.committed(7, &first), Ok(Effect::Conflict));
+    c.committed(7, &assignment(1, 7)).unwrap();
+    assert_eq!(c.committed(7, &first), Ok(Effect::New));
+    c.committed(8, &assignment(3, 8)).unwrap();
+    c.applied = 41;
+    let mut c = Counter::decode(41, &c.image()).unwrap();
+    let stale = fenced(1, 7, 2, &90u64.to_be_bytes());
+    assert_eq!(c.committed(7, &stale), Ok(Effect::Conflict));
+    assert_eq!(c.committed(8, &stale), Ok(Effect::Conflict));
+    assert_eq!(c.committed(8, &first[17..]), Ok(Effect::Conflict));
+    assert_eq!(c.committed(8, &fenced(3, 8, 1, &10u64.to_be_bytes())), Ok(Effect::Duplicate));
+    assert_eq!(c.committed(8, &fenced(3, 8, 2, &5u64.to_be_bytes())), Ok(Effect::New));
+    assert_eq!(c.total, 15);
 }

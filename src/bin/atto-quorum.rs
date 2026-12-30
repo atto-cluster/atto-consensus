@@ -157,13 +157,14 @@ impl Counter {
                 if data.is_empty() {
                     continue;
                 }
-                let result = self.apply_command(&data)?;
+                let result = self.committed(v.entry_term(idx)?, &data)?;
                 if let Some(p) = pending.remove(&idx) {
-                    let id = u64::from_be_bytes(data[1..9].try_into()?);
-                    let expected = u64::from_be_bytes(p.command[9..17].try_into()?);
-                    if p.command == data && decision::confirm(
+                    if p.command != data { continue; }
+                    let id = u64::from_be_bytes(data[18..26].try_into()?);
+                    let expected = u64::from_be_bytes(p.command[26..34].try_into()?);
+                    if decision::confirm(
                         result, (p.term, p.id, expected),
-                        (v.term(), id, u64::from_be_bytes(data[9..17].try_into()?)),
+                        (v.term(), id, u64::from_be_bytes(data[26..34].try_into()?)),
                     ) {
                         let _ = p.reply.try_send(Kind::Processed);
                     }
@@ -203,7 +204,8 @@ fn main() -> Result<()> {
     let mut v = Voter::open_with(id, "raft.db".as_ref(), Some(Counter::valid))?;
     let mut pending = BTreeMap::new();
     let mut actor = Counter::default();
-    actor.replay(&mut v, &mut pending)?;
+    // Flush startup Ready before replay or local checkpointing. The event
+    // loop always replays the durable prefix before servicing any requests.
     let mut links = BTreeMap::new();
     for (i, addr) in peers.into_iter().enumerate() {
         let to = i as u64 + 1;
@@ -244,11 +246,12 @@ fn main() -> Result<()> {
             }));
         }
     });
+    let mut announced = 0;
     let mut next = Instant::now() + TICK;
     loop {
         if Instant::now() >= next {
             v.tick();
-            grants.reap(v.leader().then_some(v.term()), Instant::now());
+            grants.reap(actor.owner.permits(v.leader(), id, v.term()).then_some(v.term()), Instant::now());
             next = Instant::now() + TICK;
             for (&to, l) in &links {
                 let sent = l.snapshot.swap(0, Ordering::AcqRel);
@@ -260,7 +263,6 @@ fn main() -> Result<()> {
                 }
             }
         }
-        credits.publish(v.leader().then_some(v.term()));
         pending.retain(|_, p| p.term == v.term() && v.leader() && p.until > Instant::now());
         for m in v.flush()? {
             if let Some(l) = links.get(&m.to) {
@@ -273,16 +275,27 @@ fn main() -> Result<()> {
             }
         }
         actor.replay(&mut v, &mut pending)?;
+        let authorized = actor.owner.permits(v.leader(), id, v.term());
+        credits.publish(authorized.then_some(v.term()));
+        if v.leader() && !authorized && announced != v.term() {
+            let term = v.term();
+            let before = v.last_index();
+            v.propose(counter::assignment(id, term))?;
+            if v.last_index() > before {
+                announced = term;
+                continue;
+            }
+        }
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Event::Peer(peer, msg)) => {
                 let _ = v.step(peer, *msg);
             }
             Ok(Event::Inspect(reply)) => {
                 let _ =
-                    reply.try_send([u64::from(v.leader()), v.term(), actor.applied, actor.total]);
+                    reply.try_send([u64::from(authorized), v.term(), actor.applied, actor.total]);
             }
             Ok(Event::Request(f, reply, permit, deadline)) => {
-                if !v.leader() || f.epoch != v.term() || f.incarnation != id {
+                if !authorized || f.epoch != v.term() || f.incarnation != id {
                     let _ = reply.try_send(Kind::Stale);
                     continue;
                 }
@@ -290,9 +303,7 @@ fn main() -> Result<()> {
                     let _ = reply.try_send(Kind::Full);
                     continue;
                 }
-                let mut data = vec![1];
-                data.extend(f.correlation.to_be_bytes());
-                data.extend(&f.payload);
+                let data = counter::fenced(id, v.term(), f.correlation, &f.payload);
                 let before = v.last_index();
                 v.propose(data.clone())?;
                 if v.last_index() > before {
