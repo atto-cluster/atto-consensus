@@ -79,6 +79,27 @@ impl Group {
         Some(result)
     }
 
+    fn move_key(&self, route: atto_consensus::client::MobileRoute, key:u64) -> bool {
+        let m = self.identity(8);
+        let mut io = connect(self.peers[route.owner as usize-1],format!("voter-{}.test",route.owner),
+            m.ca,m.leaf,m.key).unwrap();
+        for word in [0,u64::from_be_bytes(*b"ATTOMOV2"),route.term,key,route.generation] {
+            io.write_all(&word.to_be_bytes()).unwrap();
+        }
+        let mut ack = [0];
+        io.read_exact(&mut ack).unwrap();
+        ack == [1]
+    }
+
+    fn roam_status(&self, i:usize) -> Option<(u64,u64)> {
+        let m = self.identity(6);
+        let mut io = connect(self.peers[i],format!("voter-{}.test",i+1),m.ca,m.leaf,m.key).ok()?;
+        let mut data = [0;352];
+        io.read_exact(&mut data).ok()?;
+        Some((u64::from_be_bytes(data[96..104].try_into().ok()?),
+            u64::from_be_bytes(data[104..112].try_into().ok()?)))
+    }
+
     fn freeze(&self, leader: u64, term: u64, actor: u64) -> bool {
         let m = self.identity(8);
         let mut io = connect(self.peers[leader as usize-1], format!("voter-{leader}.test"), m.ca, m.leaf, m.key).unwrap();
@@ -123,6 +144,26 @@ fn paired_groups_move_and_recover_independently() {
     });
     // Even with the right server CA a client from the other domain cannot
     // obtain the monitor response.
+    let mut route = proxy.send_roaming(264,1,11,budget).unwrap();
+    for (seq,value) in [(2,3),(3,7),(4,2),(5,1)] {
+        let previous = route;
+        let src = [&a,&b][route.side as usize];
+        assert!(src.move_key(route,264));
+        route = wait("new committed generation", || proxy.mobile_route(264)
+            .filter(|r| r.generation == previous.generation+1 && r.side != previous.side));
+        if route.generation >= 3 {
+            let stale = atto_consensus::client::MobileRoute { generation: route.generation-2, ..route };
+            assert_eq!(proxy.send_at_generation(stale,264,seq,99,u64::MAX), Ok(Receipt::Stale));
+            assert!(![&a,&b][route.side as usize].move_key(stale,264));
+        }
+        proxy.send(264,seq,value,budget).unwrap();
+    }
+    let check_roam = |expected| wait("roaming actor convergence", || {
+        (0..5).all(|i| a.roam_status(i) == Some((5,expected)) &&
+            b.roam_status(i) == Some((0,0))).then_some(())
+    });
+    check_roam(233);
+    println!("roaming key 264 crossed four live barriers, stale generations rejected");
     let wrong = b.identity(6);
     if let Ok(mut stream) = connect(a.peers[old as usize - 1], format!("voter-{old}.test"),
         a.ca.clone(), wrong.leaf, wrong.key) {
@@ -255,6 +296,11 @@ fn paired_groups_move_and_recover_independently() {
     verify(92);
     println!("live move 8: fenced source, minority denied, recovered 19 -> 45 -> 92");
 
+    check_roam(233);
+    fresh.send(264,5,1,budget).unwrap();
+    fresh.send(264,6,4,budget).unwrap();
+    check_roam(470);
+    println!("roaming key 264 recovered generation 5 after checkpoints and restart");
     drop(_restored);
     qualify_empty_pair();
     disjoint_groups();

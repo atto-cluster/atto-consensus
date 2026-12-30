@@ -6,7 +6,11 @@ use std::collections::BTreeMap;
 const KEEP: usize = 1024;
 const MAGIC: &[u8] = b"ATTOCTR1";
 
+pub type Roamer = atto_node::mobile::Mobile<atto_node::guest::Reducer<super::actors::Fold>>;
+pub fn roaming(key: u64) -> bool { (264..280).contains(&key) }
 pub struct Counter {
+    pub roam: BTreeMap<u64, Roamer>,
+    pub realm: Option<u16>,
     pub side: Option<u16>,
     pub moved: [u64; 2],
     pub actors: atto_node::Host,
@@ -76,6 +80,23 @@ impl Counter {
     }
 
     pub fn image(&self) -> Vec<u8> {
+        let base = self.base_image();
+        if self.roam.is_empty() { return base; }
+        let mut out = b"ATTOROM1".to_vec();
+        out.push(self.realm.unwrap() as u8);
+        out.extend((base.len() as u32).to_be_bytes());
+        out.extend(base);
+        for (id, actor) in &self.roam {
+            let bytes = actor.image();
+            out.extend(id.to_be_bytes());
+            out.extend((bytes.len() as u32).to_be_bytes());
+            out.extend(bytes);
+        }
+        out.extend(crc32fast::hash(&out).to_be_bytes());
+        out
+    }
+
+    fn base_image(&self) -> Vec<u8> {
         let core = self.counter_image();
         let mut out = b"ATTOSHR3".to_vec();
         out.extend((core.len() as u32).to_be_bytes());
@@ -117,6 +138,32 @@ impl Counter {
     }
 
     pub fn decode(index: u64, bytes: &[u8]) -> Option<Self> {
+        if !bytes.starts_with(b"ATTOROM1") { return Self::base_decode(index, bytes); }
+        if !(17..=65536).contains(&bytes.len()) { return None; }
+        let (body, crc) = bytes.split_at(bytes.len()-4);
+        if crc32fast::hash(body).to_be_bytes() != crc { return None; }
+        let side = body[8] as u16;
+        let len = u32::from_be_bytes(body[9..13].try_into().ok()?) as usize;
+        let mut rest = &body[13..];
+        let mut c = Self::base_decode(index, rest.get(..len)?)?;
+        if side > 1 || c.side.is_some_and(|s| s != side) { return None; }
+        rest = &rest[len..];
+        let mut prev = 0;
+        while !rest.is_empty() {
+            if rest.len() < 12 { return None; }
+            let id = word(rest);
+            let n = u32::from_be_bytes(rest[8..12].try_into().ok()?) as usize;
+            if !roaming(id) || id <= prev || n > rest.len()-12 { return None; }
+            c.roam.insert(id, Roamer::restore(id, (id%2) as u16, side, &rest[12..12+n])?);
+            prev = id;
+            rest = &rest[12+n..];
+        }
+        if prev == 0 { return None; }
+        c.realm = Some(side);
+        Some(c)
+    }
+
+    fn base_decode(index: u64, bytes: &[u8]) -> Option<Self> {
         let legacy = bytes.starts_with(b"ATTOSHR1");
         let mobile = bytes.starts_with(b"ATTOSHR4");
         let virtuals = mobile || bytes.starts_with(b"ATTOSHR3");
@@ -201,7 +248,7 @@ impl Counter {
         if sum > total || (retired == 0 && sum != total) || (retired != 0 && seen.len() != KEEP) {
             return None;
         }
-        Some(Self { side: None, moved: [0;2], actors: super::actors::bind(), keyed: Default::default(), owner, applied: index, total, retired, seen, bounded: true })
+        Some(Self { roam: BTreeMap::new(), realm: None, side: None, moved: [0;2], actors: super::actors::bind(), keyed: Default::default(), owner, applied: index, total, retired, seen, bounded: true })
     }
 }
 
@@ -249,7 +296,7 @@ use atto_registry::term_owner::TermOwner;
 impl Default for Counter {
     fn default() -> Self {
         Self {
-            side: None, moved: [0;2], actors: super::actors::bind(), keyed: Default::default(), owner: TermOwner::new(3),
+            roam: BTreeMap::new(), realm: None, side: None, moved: [0;2], actors: super::actors::bind(), keyed: Default::default(), owner: TermOwner::new(3),
             applied: 0, total: 0, retired: 0, seen: BTreeMap::new(), bounded: false,
         }
     }
@@ -290,6 +337,31 @@ impl Counter {
             2 if data.len() == 17 => {
                 self.owner.install(node, term);
                 Ok(Effect::Conflict) // administrative entries never acknowledge increments
+            }
+            7..=9 if data.len() >= 34 && decision::authorized(self.owner.assignment(),node,epoch,term) => {
+                // tag, leader, term, side, sequence, value, actor, generation
+                let side = data[17] as u16;
+                if side > 1 || self.realm.is_some_and(|s| s != side) || data.len() < 50 {
+                    return Ok(Effect::Conflict);
+                }
+                let id = word(&data[34..]);
+                if !roaming(id) { return Ok(Effect::Conflict); }
+                let generation = word(&data[42..]);
+                let actor = self.roam.entry(id).or_insert_with(|| Roamer::new(id,(id%2) as u16,side).unwrap());
+                self.realm = Some(side);
+                self.bounded = true;
+                let effect = match data[0] {
+                    7 if data.len() == 50 => match actor.deliver(generation,word(&data[18..]),word(&data[26..])) {
+                        atto_node::Outcome::Applied => Effect::New,
+                        atto_node::Outcome::Duplicate => Effect::Duplicate,
+                        _ => Effect::Conflict,
+                    },
+                    8 if data.len() == 50 && actor.freeze(generation) => Effect::New,
+                    9 if actor.generation().checked_add(1) == Some(generation) &&
+                        actor.install(side ^ 1, &data[50..]) => Effect::New,
+                    _ => Effect::Conflict,
+                };
+                Ok(effect)
             }
             5 | 6 if data.len() >= 25 && decision::authorized(self.owner.assignment(), node, epoch, term) => {
                 let id = word(&data[17..]);
@@ -461,4 +533,15 @@ fn handoff_survives_both_checkpoints_and_rejects_delayed_commands() {
     assert_eq!(dst.committed(7, &send(2, 3)), Ok(Effect::New));
     assert_eq!(dst.committed(7, &install), Ok(Effect::Conflict));
     assert_eq!(dst.keyed.state(262).unwrap(), 23u64.to_be_bytes());
+}
+
+pub fn roaming_command(node: u64, term: u64, side: u16, key: u64, generation: u64,
+                       install: Option<&[u8]>) -> Vec<u8> {
+    let mut data = fenced(node,term,0,&0u64.to_be_bytes());
+    data[0] = if install.is_some() { 9 } else { 8 };
+    data[17] = side as u8;
+    data.extend(key.to_be_bytes());
+    data.extend(generation.to_be_bytes());
+    if let Some(image) = install { data.extend(image); }
+    data
 }
