@@ -202,7 +202,7 @@ fn main() -> Result<()> {
     );
     let socket = TcpListener::bind(peers[id as usize - 1])?;
     let mut v = Voter::open_with(id, "raft.db".as_ref(), Some(Counter::valid))?;
-    let mut pending = BTreeMap::new();
+    let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
     let mut actor = Counter::default();
     // Flush startup Ready before replay or local checkpointing. The event
     // loop always replays the durable prefix before servicing any requests.
