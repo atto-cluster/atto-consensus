@@ -32,11 +32,12 @@ const MAX_PACKET: usize = 131072;
 const STATUS: u64 = 6;
 const CLIENT: u64 = 7;
 enum Event {
+    Transfer(u64, u64, SyncSender<bool>),
     Peer(u64, Box<Message>),
     Inspect(SyncSender<[u64; 8]>),
     Request(Frame, SyncSender<Kind>, Permit, u64),
 }
-fn handle(id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
+fn handle(group: Option<u16>, id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     match peer {
         STATUS => {
@@ -50,7 +51,18 @@ fn handle(id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io
             }
             io.flush()
         }
-        CLIENT => admission::serve(id, io, tx, credits, grants),
+        CLIENT => admission::serve(group, id, io, tx, credits, grants),
+        8 if group.is_some() => {
+            let mut body = [0; 16];
+            io.read_exact(&mut body)?;
+            let term = u64::from_be_bytes(body[..8].try_into().unwrap());
+            let target = u64::from_be_bytes(body[8..].try_into().unwrap());
+            let (reply, rx) = mpsc::sync_channel(1);
+            tx.try_send(Event::Transfer(term, target, reply)).map_err(|_| invalid())?;
+            let accepted = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| invalid())?;
+            io.write_all(&[u8::from(accepted)])?;
+            io.flush()
+        }
         _ => loop {
             let mut len = [0; 4];
             io.read_exact(&mut len)?;
@@ -180,18 +192,42 @@ fn main() -> Result<()> {
         .nth(1)
         .ok_or("expected voter ID")?
         .parse()?;
-    let peers: Vec<SocketAddr> = fs::read_to_string("peers")?
+    match std::env::args().nth(2).as_deref() {
+        None => run(id, None, ".".as_ref()),
+        Some("--paired") if std::env::args().len() == 3 => {
+            if std::path::Path::new("raft.db").exists() {
+                return Err("do not split an existing single-group store".into());
+            }
+            for file in ["ca.der", "1.der", "2.der", "3.der", "4.der", "5.der", "6.der", "7.der", "8.der"] {
+                if fs::read(format!("group-0/{file}"))? == fs::read(format!("group-1/{file}"))? {
+                    return Err("paired groups require distinct credentials".into());
+                }
+            }
+            thread::spawn(move || {
+                if let Err(e) = run(id, Some(0), "group-0".as_ref()) {
+                    eprintln!("group 0 stopped: {e}");
+                }
+                std::process::exit(1);
+            });
+            run(id, Some(1), "group-1".as_ref())
+        }
+        _ => Err("expected voter ID and optional --paired".into()),
+    }
+}
+
+fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
+    let peers: Vec<SocketAddr> = fs::read_to_string(dir.join("peers"))?
         .lines()
         .map(str::parse)
         .collect::<std::result::Result<_, _>>()?;
     if !(1..=5).contains(&id) || peers.len() != 5 {
         return Err("expected five peers".into());
     }
-    let certs = (1..=7)
-        .map(|i| fs::read(format!("{i}.der")))
+    let certs = (1..=if group.is_some() { 8 } else { 7 })
+        .map(|i| fs::read(dir.join(format!("{i}.der"))))
         .collect::<io::Result<Vec<_>>>()?;
-    let ca = fs::read("ca.der")?;
-    let key = fs::read("key.der")?;
+    let ca = fs::read(dir.join("ca.der"))?;
+    let key = fs::read(dir.join("key.der"))?;
     let cert = certs[id as usize - 1].clone();
     let pins = certs
         .iter()
@@ -203,7 +239,7 @@ fn main() -> Result<()> {
             .map_err(|e| e.to_string())?,
     );
     let socket = TcpListener::bind(peers[id as usize - 1])?;
-    let mut v = Voter::open_with(id, "raft.db".as_ref(), Some(Counter::valid))?;
+    let mut v = Voter::open_scoped(id, &dir.join("raft.db"), Some(Counter::valid), group)?;
     let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
     let mut actor = Counter::default();
     // Flush startup Ready before replay or local checkpointing. The event
@@ -242,7 +278,7 @@ fn main() -> Result<()> {
             tasks.push(thread::spawn(move || {
                 if let Ok((peer, stream)) = tls.identify(sock) {
                     if peer != id {
-                        let _ = handle(id, sessions, pool, peer, stream, tx);
+                        let _ = handle(group, id, sessions, pool, peer, stream, tx);
                     }
                 }
             }));
@@ -277,9 +313,9 @@ fn main() -> Result<()> {
             }
         }
         actor.replay(&mut v, &mut pending)?;
-        let authorized = actor.owner.permits(v.leader(), id, v.term());
+        let authorized = !v.draining() && actor.owner.permits(v.leader(), id, v.term());
         credits.publish(authorized.then_some(v.term()));
-        if v.leader() && !authorized && announced != v.term() {
+        if v.leader() && !v.draining() && !authorized && announced != v.term() {
             let term = v.term();
             let before = v.last_index();
             v.propose(counter::assignment(id, term))?;
@@ -289,6 +325,15 @@ fn main() -> Result<()> {
             }
         }
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Event::Transfer(term, target, reply)) => {
+                let started = group.is_some() && authorized && pending.is_empty()
+                    && v.transfer(term, target);
+                if started {
+                    credits.publish(None);
+                    grants.reap(None, Instant::now());
+                }
+                let _ = reply.try_send(started);
+            }
             Ok(Event::Peer(peer, msg)) => {
                 let _ = v.step(peer, *msg);
             }

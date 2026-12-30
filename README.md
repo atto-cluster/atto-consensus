@@ -134,3 +134,11 @@ The first four monitor words retain their original meaning. The next four expose
 The actor at ID 7 applies the statically included guests/fold.atto to (prior state, input) using the pinned Rust backend evaluator. The result must be a nonnegative signed 64-bit integer. A failed evaluation leaves the state and last delivery unchanged. There is no upstream capability. Keep the guest code, evaluator revision and schema identical on all replicas. New program semantics require a new schema and explicit state migration.
 
 ATTOSHR2 accepts ATTOSHR1 by restoring its exact three bindings first and initializing only the new actor. The guest CI run also invokes Cranelift on the same source and inputs and compares against the replicated result. Routing, retry and storage stay in the Rust host.
+
+## Paired groups
+
+Start a fresh cluster with `atto-quorum ID --paired`. Each of the five processes runs two separate Raft loops. Prepare group-0 and group-1 directories on every voter, each with a peers file, private key.der, ca.der and pinned public certificates 1.der through 8.der. Use different ports, CAs and keys per group. Each group owns a separate raft.db, term, log, checkpoint, connection set and credit pool. The original single-group invocation remains supported. This mode does not import an existing single-group database.
+
+Layout v1 maps 4096 logical buckets onto two replica groups. Actor IDs 4 and 6 route to group 0, IDs 3, 5 and 7 to group 1. Use PairedProxy with group-scoped credentials in group order for hosted actors. The legacy counter proxy connects to group 1. Reject wrong-group writes before reserving credits. Leadership changes move every bucket in the selected group. Bucket reassignment between groups is not supported.
+
+Only the separately pinned operator certificate 8 can initiate a transfer. On a new TLS session to the current leader send the current term and target voter as two big-endian u64 words. Response byte 1 means transfer started, 0 means refused. Stop issuing new work to the old leader. Wait for a higher committed term before considering the handoff complete. If a transfer aborts, rediscovery can revalidate the exact original route. In-flight operations still require same-ID reconciliation.

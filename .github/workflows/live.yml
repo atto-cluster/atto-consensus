@@ -18,11 +18,11 @@ jobs:
       - name: Five isolated network namespaces and five private databases
         env:
           ATTO_BRIDGE: atto-raft
-        run: cargo test --test network -- --nocapture
+        run: cargo test --test network --test paired -- --nocapture
       - name: Mix native and OCI voters and disconnect two live follower networks
         env:
           ATTO_BRIDGE: atto-raft
           ATTO_MIXED: "1"
-        run: cargo test --test network -- --nocapture
+        run: cargo test --test network --test paired -- --nocapture
       - if: always()
         run: docker network rm atto-raft

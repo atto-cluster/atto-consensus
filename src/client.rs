@@ -69,7 +69,7 @@ impl CounterProxy {
         let installed = match &mut self.binding {
             Binding::Legacy(p) => p.install(t, id, endpoints),
             Binding::Credit(p) => p.install(t, id, endpoints),
-            Binding::Shard(p) => p.install(t, id, endpoints),
+            Binding::Shard(p) => p.revalidate(t, id, &endpoints) || p.install(t, id, endpoints),
         };
         if !installed {
             return false;
@@ -156,5 +156,22 @@ impl ActorProxy {
     {
         if !(4..=7).contains(&actor) { return Err(Failure::Invalid); }
         self.0.dispatch(actor, sequence, message, budget)
+    }
+}
+
+/// Stable actor addressing for the two independently elected groups.
+/// Each group has its own session, retry state and term high-water mark.
+pub struct PairedProxy {
+    routes: [ActorProxy; 2],
+}
+
+impl PairedProxy {
+    pub fn new(routes: [ActorProxy; 2]) -> Self { Self { routes } }
+
+    pub fn send(&mut self, actor: u64, seq: u64, value: u64, budget: Duration)
+        -> Result<(u64, u64), Failure>
+    {
+        let group = atto_registry::layout::Layout::paired().group(actor).ok_or(Failure::Invalid)?;
+        self.routes[group as usize].send(actor, seq, value, budget)
     }
 }
