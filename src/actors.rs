@@ -1,7 +1,15 @@
 //! Deterministic native bindings for the durable shard.
 use atto_node::{Actor, Host};
 
-pub const IDS: [u64; 3] = [4, 5, 6];
+use atto_node::guest::{Program, Reducer};
+
+pub const IDS: [u64; 4] = [4, 5, 6, 7];
+
+struct Fold;
+impl Program for Fold {
+    const SCHEMA: u64 = 701;
+    const SOURCE: &'static str = include_str!("../guests/fold.atto");
+}
 
 struct Register;
 struct Peak;
@@ -41,11 +49,12 @@ pub fn schema(id: u64) -> Option<u64> {
         4 => Some(Register::SCHEMA),
         5 => Some(Peak::SCHEMA),
         6 => Some(Sum::SCHEMA),
+        7 => Some(Fold::SCHEMA),
         _ => None,
     }
 }
 
-pub fn bind() -> Host {
+pub fn legacy() -> Host {
     let mut h = Host::default();
     assert!(h.bind::<Register>(4));
     assert!(h.bind::<Peak>(5));
@@ -53,6 +62,16 @@ pub fn bind() -> Host {
     h
 }
 
-pub fn values(h: &Host) -> [u64; 3] {
+pub fn bind() -> Host {
+    let mut h = legacy();
+    assert!(upgrade(&mut h));
+    h
+}
+
+pub fn upgrade(h: &mut Host) -> bool {
+    h.bind::<Reducer<Fold>>(7)
+}
+
+pub fn values(h: &Host) -> [u64; 4] {
     IDS.map(|id| word(h.state(id).unwrap()))
 }

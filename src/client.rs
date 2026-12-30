@@ -147,14 +147,14 @@ pub struct ActorProxy(CounterProxy);
 
 impl ActorProxy {
     pub fn new(peers: [SocketAddr; 5], monitor: Identity, client: Identity) -> Self {
-        let pool = ActorPool::new(vec![4, 5, 6], 2, 3, client).expect("static shard bindings");
+        let pool = ActorPool::new(vec![4, 5, 6, 7], 2, 3, client).expect("static shard bindings");
         Self(CounterProxy { peers, monitor, binding: Binding::Shard(pool), route: None })
     }
 
     pub fn send(&mut self, actor: u64, sequence: u64, message: u64, budget: Duration)
         -> Result<(u64, u64), Failure>
     {
-        if !(4..=6).contains(&actor) { return Err(Failure::Invalid); }
+        if !(4..=7).contains(&actor) { return Err(Failure::Invalid); }
         self.0.dispatch(actor, sequence, message, budget)
     }
 }

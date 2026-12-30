@@ -125,6 +125,12 @@ Fenced commands carry the voter and term. During application the embedded term m
 
 ## Durable actor shard
 
-Schema 3 negotiates a shared session for actor 4 (register), 5 (peak) and 6 (checked sum). The original counter remains on schemas 1 and 2. All four actors move together under the committed term assignment. One authenticated writer sends an eight-byte unsigned message with a sequence starting at 1 per hosted actor. Wait for Processed or retry the identical message before advancing. Only the most recent receipt per hosted actor is retained. An older sequence, gap, conflict or overflow cannot change state. A rejected transition may surface as an uncertain result.
+Schema 3 negotiates a shared session for actor 4 (register), 5 (peak), 6 (checked sum) and 7 (Atto fold). The original counter remains on schemas 1 and 2. All five actors move together under the committed term assignment. One authenticated writer sends an eight-byte unsigned message with a sequence starting at 1 per hosted actor. Wait for Processed or retry the identical message before advancing. Only the most recent receipt per hosted actor is retained. An older sequence, gap, conflict or overflow cannot change state. A rejected transition may surface as an uncertain result.
 
-The first four monitor words retain their original meaning. The next three expose the local register, peak and sum for convergence checks only. These can lag the leader. Checkpoints bind all three states and their latest deliveries to the counter image and applied index under one checksum. Existing counter-only checkpoints initialize empty actor bindings. Stop all old binaries before enabling these new entries and back up each database.
+The first four monitor words retain their original meaning. The next four expose the local register, peak, sum and Atto fold for convergence checks only. These can lag the leader. Checkpoints bind all hosted states and their latest deliveries to the counter image and applied index under one checksum. Existing counter-only checkpoints initialize empty actor bindings. Stop all old binaries before enabling these new entries and back up each database.
+
+### Atto guest reducer
+
+The actor at ID 7 applies the statically included guests/fold.atto to (prior state, input) using the pinned Rust backend evaluator. The result must be a nonnegative signed 64-bit integer. A failed evaluation leaves the state and last delivery unchanged. There is no upstream capability. Keep the guest code, evaluator revision and schema identical on all replicas. New program semantics require a new schema and explicit state migration.
+
+ATTOSHR2 accepts ATTOSHR1 by restoring its exact three bindings first and initializing only the new actor. The guest CI run also invokes Cranelift on the same source and inputs and compares against the replicated result. Routing, retry and storage stay in the Rust host.

@@ -74,7 +74,7 @@ impl Counter {
 
     pub fn image(&self) -> Vec<u8> {
         let core = self.counter_image();
-        let mut out = b"ATTOSHR1".to_vec();
+        let mut out = b"ATTOSHR2".to_vec();
         out.extend((core.len() as u32).to_be_bytes());
         out.extend(core);
         out.extend(self.actors.image());
@@ -106,7 +106,8 @@ impl Counter {
     }
 
     pub fn decode(index: u64, bytes: &[u8]) -> Option<Self> {
-        if !bytes.starts_with(b"ATTOSHR1") {
+        let legacy = bytes.starts_with(b"ATTOSHR1");
+        if !legacy && !bytes.starts_with(b"ATTOSHR2") {
             return Self::decode_counter(index, bytes);
         }
         if !(16..=65536).contains(&bytes.len()) { return None; }
@@ -116,7 +117,11 @@ impl Counter {
         if len > body.len() - 12 { return None; }
         let (core, actors) = body[12..].split_at(len);
         let mut restored = Self::decode_counter(index, core)?;
-        if !restored.actors.restore(actors) { return None; }
+        if legacy {
+            let mut previous = super::actors::legacy();
+            if !previous.restore(actors) || !super::actors::upgrade(&mut previous) { return None; }
+            restored.actors = previous;
+        } else if !restored.actors.restore(actors) { return None; }
         Some(restored)
     }
 
@@ -180,7 +185,7 @@ mod tests {
             c.applied = i;
         }
         let mut bytes = c.image();
-        assert_eq!(bytes.len(), 16428 + 16 + 8 + 3 * 48);
+        assert_eq!(bytes.len(), 16428 + 16 + 8 + 4 * 48);
         assert!(!Counter::valid(99999, &bytes));
         let mut restored = Counter::decode(100000, &bytes).unwrap();
         bytes[22] ^= 1;
@@ -288,4 +293,24 @@ fn migration_fences_stale_commands_even_after_a_cold_restore() {
     assert_eq!(c.committed(8, &fenced(3, 8, 1, &10u64.to_be_bytes())), Ok(Effect::Duplicate));
     assert_eq!(c.committed(8, &fenced(3, 8, 2, &5u64.to_be_bytes())), Ok(Effect::New));
     assert_eq!(c.total, 15);
+}
+
+#[test]
+fn old_shard_images_preserve_sequences_and_initialize_only_the_new_binding() {
+    let mut c = Counter::default();
+    c.bounded = true;
+    c.applied = 12;
+    let mut previous = super::actors::legacy();
+    assert_eq!(previous.deliver(6, 601, 1, 17), atto_node::Outcome::Applied);
+    let core = c.counter_image();
+    let mut image = b"ATTOSHR1".to_vec();
+    image.extend((core.len() as u32).to_be_bytes());
+    image.extend(core);
+    image.extend(previous.image());
+    image.extend(crc32fast::hash(&image).to_be_bytes());
+    let mut restored = Counter::decode(12, &image).unwrap();
+    assert_eq!(restored.actors.deliver(6, 601, 1, 17), atto_node::Outcome::Duplicate);
+    assert_eq!(super::actors::values(&restored.actors), [0,0,17,0]);
+    assert_eq!(restored.actors.deliver(7, 701, 1, 9), atto_node::Outcome::Applied);
+    assert_eq!(super::actors::values(&restored.actors), [0,0,17,9]);
 }
