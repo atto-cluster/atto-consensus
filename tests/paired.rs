@@ -345,9 +345,11 @@ fn disjoint_groups() {
     let dst = start_group(1);
     agree(&target, 3, 20);
     drop(src);
-    let batch = proxy.send_batch(&[(8,1,11), (9,2,3), (262,2,1)], budget).unwrap();
-    assert_eq!(batch.len(), 3);
-    assert!(batch.iter().all(Result::is_ok));
+    let batch = proxy.send_batch(&[(8,1,11), (9,2,3), (262,2,1), (10,1,99)], budget).unwrap();
+    assert_eq!(batch.len(), 4);
+    assert!(batch[..3].iter().all(Result::is_ok), "{batch:?}");
+    assert!(batch[3].is_err());
+    println!("disjoint batch: moved and local keys acknowledged, offline unmoved key refused");
     agree(&target, 3, 33);
     drop(dst);
     let _dst = start_group(1);

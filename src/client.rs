@@ -251,7 +251,10 @@ impl ActorProxy {
                                 }
                             }
                         }
-                        if work.is_empty() || start.elapsed() >= budget { break; }
+                        // No source leader. Return per-key failures for the
+                        // remaining source work before it consumes the
+                        // destination retry budget.
+                        if !out.is_empty() || start.elapsed() >= budget { break; }
                     }
                 }
             }
