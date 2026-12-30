@@ -143,7 +143,7 @@ fn quorum_restart() {
     drop(held);
     let launch = |i: usize| Some(start(&path(i), i + 1, peers[i]));
     let mut nodes: Vec<_> = (0..5).map(launch).collect();
-    let status = |i: usize| -> Option<[u64; 4]> {
+    let status = |i: usize| -> Option<[u64; 7]> {
         let mut conn = connect(
             peers[i],
             format!("voter-{}.test", i + 1),
@@ -152,7 +152,7 @@ fn quorum_restart() {
             ids[5].1.clone(),
         )
         .ok()?;
-        let mut data = [0u64; 4];
+        let mut data = [0u64; 7];
         for v in &mut data {
             let mut b = [0; 8];
             conn.read_exact(&mut b).ok()?;
@@ -180,11 +180,26 @@ fn quorum_restart() {
                 .then_some(())
         })
     };
+    let mut actors = atto_consensus::client::ActorProxy::new(
+        peers.clone().try_into().unwrap(),
+        Identity { ca: ca.der().to_vec(), leaf: ids[5].0.clone(), key: ids[5].1.clone() },
+        Identity { ca: ca.der().to_vec(), leaf: ids[6].0.clone(), key: ids[6].1.clone() },
+    );
+    let verify_actors = |expected: [u64; 3]| {
+        wait("durable actor convergence", || {
+            (0..5).all(|i| status(i).is_some_and(|s| s[4..] == expected)).then_some(())
+        });
+    };
+    let budget = Duration::from_secs(20);
     let delta = producer();
     assert_eq!(delta, 10);
     let (first, t) = proxy.increment(1, delta, Duration::from_secs(20)).unwrap();
     let first = first as usize - 1;
     all(10);
+    for id in 4..=6 {
+        assert_eq!(actors.send(id, 1, delta, budget).unwrap(), (first as u64 + 1, t));
+    }
+    verify_actors([10,10,10]);
     use atto_wire::{v2::{Offer, Request}, Frame, Kind};
     use std::time::{SystemTime, UNIX_EPOCH};
     let open = |i: usize| {
@@ -267,6 +282,10 @@ fn quorum_restart() {
     let second = second as usize - 1;
     assert_ne!(first, second);
     assert!(t2 > t);
+    for id in 4..=6 {
+        assert_eq!(actors.send(id, 1, delta, budget).unwrap(), (second as u64 + 1, t2));
+        actors.send(id, 2, 3, budget).unwrap();
+    }
     let mut owner = session(second);
     abandoned.write(1, &mut owner).unwrap();
     assert_eq!(Frame::read(&mut owner).unwrap().kind, Kind::Stale);
@@ -304,6 +323,7 @@ fn quorum_restart() {
     });
     println!("previous leader recovered through checkpoint and suffix at {committed}");
     all(30);
+    verify_actors([3,10,13]);
     println!(
         "leader {} -> {}, term {t} -> {t2}, all five recovered 30",
         first + 1,
@@ -327,6 +347,12 @@ fn quorum_restart() {
     let (_, t3) = proxy.increment(3, 40, Duration::from_secs(20)).unwrap();
     assert!(t3 > t2);
     all(70);
+    verify_actors([3,10,13]);
+    for id in 4..=6 {
+        actors.send(id, 2, 3, budget).unwrap();
+        actors.send(id, 3, 8, budget).unwrap();
+    }
+    verify_actors([8,10,21]);
     consume(status(0).unwrap()[3]);
     if mixed() {
         let net = std::env::var("ATTO_BRIDGE").unwrap();
@@ -439,6 +465,13 @@ fn quorum_restart() {
     let last = next_id - 1;
     proxy.increment(last, last * 17 + 1, Duration::from_secs(25)).unwrap();
     all(expected);
+    verify_actors([8,10,21]);
+    for id in 4..=6 {
+        actors.send(id, 3, 8, budget).unwrap();
+        actors.send(id, 4, 12, budget).unwrap();
+    }
+    verify_actors([12,12,33]);
+    println!("actors recovered across both restarts and leadership changes: register=12 peak=12 sum=33");
     println!("100000 increments, {batches} batches, recovered total {expected}, maximum SQLite bytes {max_bytes}");
 }
 

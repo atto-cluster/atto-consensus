@@ -54,7 +54,7 @@ pub fn serve(
         b'A' => {
             let offered = Offer::read(tag.as_slice().chain(&mut io))?;
             schema = offered.schema;
-            if !matches!(schema, 1 | 2) { return Err(invalid()); }
+            if !matches!(schema, 1 | 2 | 3) { return Err(invalid()); }
             let local = Offer { min: 2, max: 2, schema };
             local.negotiate(offered)?;
             local.write(&mut io)?;
@@ -80,12 +80,13 @@ pub fn serve(
         let reserve = v2 && schema == 1 && f.payload.is_empty();
         let bytes = f.payload.len();
         let inline = match schema {
-            1 => bytes == 8,
+            1 | 3 => bytes == 8,
             2 => (8..=1024).contains(&bytes) && bytes % 8 == 0
                 && f.correlation.checked_add((bytes / 8 - 1) as u64).is_some(),
             _ => false,
         };
-        if f.kind != Kind::Send || f.schema != schema || f.sender != 2 || f.actor != 3
+        let binding = if schema == 3 { super::actors::schema(f.actor).is_some() } else { f.actor == 3 };
+        if f.kind != Kind::Send || f.schema != schema || f.sender != 2 || !binding
             || (!reserve && !inline)
         {
             return Err(invalid());

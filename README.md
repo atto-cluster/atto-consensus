@@ -122,3 +122,9 @@ The network test sends 100,000 increments in 782 batches, stops the elected lead
 Each newly elected leader proposes a voter assignment for its term. Before commitment the voter does not advertise an actor route or admit work. After commitment the registry permits the designated node while it holds leadership in that term. This is a logical term lease. It has no wall-clock duration and cannot authorize external side effects. A partitioned leader can temporarily believe it is active, but needs a majority to commit and return Processed.
 
 Fenced commands carry the voter and term. During application the embedded term must equal the Raft entry term and the assignment active at that log position. The checkpoint retains that assignment, and election in a new term requires a new grant. Earlier counter images and commands are accepted only as upgrade history preceding the first assignment. Upgrade all voters together.
+
+## Durable actor shard
+
+Schema 3 negotiates a shared session for actor 4 (register), 5 (peak) and 6 (checked sum). The original counter remains on schemas 1 and 2. All four actors move together under the committed term assignment. One authenticated writer sends an eight-byte unsigned message with a sequence starting at 1 per hosted actor. Wait for Processed or retry the identical message before advancing. Only the most recent receipt per hosted actor is retained. An older sequence, gap, conflict or overflow cannot change state. A rejected transition may surface as an uncertain result.
+
+The first four monitor words retain their original meaning. The next three expose the local register, peak and sum for convergence checks only. These can lag the leader. Checkpoints bind all three states and their latest deliveries to the counter image and applied index under one checksum. Existing counter-only checkpoints initialize empty actor bindings. Stop all old binaries before enabling these new entries and back up each database.
