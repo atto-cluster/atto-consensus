@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "3290ebcc6d6fff40ebc9a9fe09a6afd8340b672d" }
 crc32fast = "1.4"
 # Transport's existing v1 Proxy exposes this revision in its return type.
 wire-legacy = { package = "atto-wire", git = "https://github.com/atto-cluster/atto-wire.git", rev = "aab6ab0dd1571da40d1ad1b95183947416786fa3" }

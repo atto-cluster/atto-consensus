@@ -72,3 +72,33 @@ fn compact_install_restart_and_continue() {
     }
     println!("five durable checkpoints at {index}, {transfers} transfers, one suffix entry each");
 }
+
+#[test]
+fn abort_after_image_write_leaves_old_prefix_recoverable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("1");
+    let mut nodes: Vec<_> = (1..=5).map(|id| {
+        Voter::open_with(id, &dir.path().join(id.to_string()), Some(valid)).unwrap()
+    }).collect();
+    nodes[0].campaign().unwrap();
+    pump(&mut nodes);
+    nodes[0].propose(vec![42]).unwrap();
+    pump(&mut nodes);
+    let original = nodes[0].committed(0).unwrap();
+    let end = original.last().unwrap().0;
+    drop(nodes);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER simulated_failure BEFORE DELETE ON log
+            BEGIN SELECT RAISE(ABORT, 'fail between image and compaction'); END;").unwrap();
+    }
+    {
+        let mut v = Voter::open_with(1, &path, Some(valid)).unwrap();
+        v.flush().unwrap();
+        assert!(v.checkpoint(end, end.to_be_bytes().to_vec()).is_err());
+        assert!(v.committed(0).is_err());
+    }
+    let v = Voter::open_with(1, &path, Some(valid)).unwrap();
+    assert_eq!(v.checkpoint_index(), 0);
+    assert_eq!(v.committed(0).unwrap(), original);
+}

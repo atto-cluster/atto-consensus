@@ -80,3 +80,39 @@ mod tests {
         assert!(confirm(Effect::New, (1, 2, 3), (1, 2, 3)));
     }
 }
+
+/// Validate the entire inclusive delivery range before touching the counter.
+pub fn admissible(first: u64, count: u64, retired: u64) -> bool {
+    first > retired && count != 0 && count <= 128 && first.checked_add(count - 1).is_some()
+}
+
+pub fn authorized(owner: Option<(u64, u64)>, source: u64, epoch: u64, entry_term: u64) -> bool {
+    epoch != 0 && (1..=5).contains(&source) && epoch == entry_term && owner == Some((source, epoch))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn no_retired_or_wrapped_id_can_enter_a_batch() {
+    let first: u64 = kani::any();
+    let count: u64 = kani::any();
+    let retired: u64 = kani::any();
+    let offset: u64 = kani::any();
+    if admissible(first, count, retired) && offset < count {
+        let id = first as u128 + offset as u128;
+        assert!(id <= u64::MAX as u128 && id > retired as u128);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn a_previous_owner_cannot_reuse_an_assignment() {
+    let node: u64 = kani::any();
+    let old: u64 = kani::any();
+    let successor: u64 = kani::any();
+    let next: u64 = kani::any();
+    let log_term: u64 = kani::any();
+    if old < next {
+        assert!(!authorized(Some((successor, next)), node, old, log_term));
+        assert!(!authorized(Some((node, old)), node, old, next));
+    }
+}

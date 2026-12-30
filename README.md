@@ -116,3 +116,9 @@ Each voter checkpoints every 64 applied entries after activation. One transactio
 On a v2 client session negotiate schema 2 for inline batches only. A request contains 1 to 128 big-endian u64 deltas. Its nonzero correlation is the first delivery ID and each following delta increments that ID by one without wrapping. A batch reserves one slot and its full encoded payload byte count. The server checks the complete range before applying any new increments. A conflicting duplicate, retired ID or arithmetic overflow prevents the entire batch from applying. Only Processed confirms success. Repeat identical IDs and deltas after an uncertain write.
 
 The network test sends 100,000 increments in 782 batches, stops the elected leader halfway through, repeats the last acknowledged ID through the new leader, restores the former leader, checks all databases, restarts the group and retries the final ID. The 2 MiB SQLite threshold is a regression check for this workload. It excludes journal files and is not a general storage guarantee.
+
+## Committed owner for actor 3
+
+Each newly elected leader proposes a voter assignment for its term. Before commitment the voter does not advertise an actor route or admit work. After commitment the registry permits the designated node while it holds leadership in that term. This is a logical term lease. It has no wall-clock duration and cannot authorize external side effects. A partitioned leader can temporarily believe it is active, but needs a majority to commit and return Processed.
+
+Fenced commands carry the voter and term. During application the embedded term must equal the Raft entry term and the assignment active at that log position. The checkpoint retains that assignment, and election in a new term requires a new grant. Earlier counter images and commands are accepted only as upgrade history preceding the first assignment. Upgrade all voters together.

@@ -95,6 +95,10 @@ impl Voter {
     pub fn term(&self) -> u64 {
         self.node.raft.term
     }
+    pub fn entry_term(&self, index: u64) -> Result<u64> {
+        if self.failed { return Err("voter needs recovery".into()); }
+        Ok(self.node.raft.raft_log.store.term(index)?)
+    }
     pub fn last_index(&self) -> u64 {
         self.node.raft.raft_log.last_index()
     }
