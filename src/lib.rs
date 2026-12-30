@@ -1,5 +1,9 @@
 //! Fixed five-voter Raft group. One local database per voter. Transport must
-//! authenticate each source ID before step. Retain the full log for replay.
+//! authenticate each source ID before step. Application checkpoints are opt-in.
+mod checkpoint;
+use checkpoint::{Store, Validator};
+use raft::{Storage, prelude::Snapshot};
+use rusqlite::OptionalExtension;
 use protobuf::Message as Codec;
 pub use raft::prelude::Message;
 use raft::{
@@ -11,12 +15,16 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Voter {
-    node: RawNode<MemStorage>,
+    node: RawNode<Store>,
+    validator: Option<Validator>,
     db: Connection,
     failed: bool,
 }
 impl Voter {
     pub fn open(id: u64, path: &Path) -> Result<Self> {
+        Self::open_with(id, path, None)
+    }
+    pub fn open_with(id: u64, path: &Path, validator: Option<Validator>) -> Result<Self> {
         if !(1..=5).contains(&id) {
             return Err("invalid voter".into());
         }
@@ -24,6 +32,7 @@ impl Voter {
         db.execute_batch(
             "PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS local(id INTEGER PRIMARY KEY,hard BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS log(idx INTEGER PRIMARY KEY,body BLOB NOT NULL);",
         )?;
         db.execute(
@@ -33,12 +42,22 @@ impl Voter {
         let hard: Vec<u8> =
             db.query_row("SELECT hard FROM local WHERE id=?", [id], |r| r.get(0))?;
         let state = HardState::parse_from_bytes(&hard)?;
+        let saved = db.query_row("SELECT body FROM checkpoint WHERE id=1", [], |r| r.get::<_, Vec<u8>>(0))
+            .optional()?.map(|b| Snapshot::parse_from_bytes(&b)).transpose()?;
+        let applied = saved.as_ref().map_or(0, |s| s.get_metadata().index);
         let storage = MemStorage::new_with_conf_state((vec![1, 2, 3, 4, 5], vec![]));
         {
             let mut core = storage.wl();
+            if let Some(s) = &saved {
+                checkpoint::validate(s, validator)?;
+                if applied > state.commit || s.get_metadata().term > state.term {
+                    return Err("checkpoint ahead of durable state".into());
+                }
+                core.apply_snapshot(s.clone())?;
+            }
             let mut stmt = db.prepare("SELECT idx,body FROM log ORDER BY idx")?;
             let mut rows = stmt.query([])?;
-            let mut last = 0;
+            let mut last = applied;
             while let Some(row) = rows.next()? {
                 let e = Entry::parse_from_bytes(&row.get::<_, Vec<u8>>(1)?)?;
                 if e.index != last + 1 || row.get::<_, u64>(0)? != e.index {
@@ -52,7 +71,9 @@ impl Voter {
             }
             core.set_hardstate(state);
         }
+        let storage = Store { log: storage, saved: std::sync::Arc::new(std::sync::RwLock::new(saved.unwrap_or_default())) };
         let cfg = Config {
+            applied,
             id,
             election_tick: 10,
             heartbeat_tick: 1,
@@ -67,6 +88,7 @@ impl Voter {
         Ok(Self {
             node: RawNode::new(&cfg, storage, &logger)?,
             db,
+            validator,
             failed: false,
         })
     }
@@ -95,9 +117,15 @@ impl Voter {
             || from == self.node.raft.id
             || !(1..=5).contains(&from)
             || msg.to != self.node.raft.id
-            || msg.has_snapshot()
+            || msg.has_snapshot() != (msg.get_msg_type() == raft::prelude::MessageType::MsgSnapshot)
         {
             return Err("invalid peer or unsupported snapshot".into());
+        }
+        if msg.has_snapshot() {
+            checkpoint::validate(msg.get_snapshot(), self.validator)?;
+            if msg.get_snapshot().get_metadata().term > msg.term {
+                return Err("snapshot term ahead of leader".into());
+            }
         }
         self.node.step(msg)?;
         Ok(())
@@ -118,11 +146,18 @@ impl Voter {
         let mut out = vec![];
         while self.node.has_ready() {
             let mut ready = self.node.ready();
-            if !ready.snapshot().is_empty() {
-                return Err("snapshot installation unsupported".into());
-            }
+            let installing = !ready.snapshot().is_empty();
             let storage = self.node.raft.raft_log.store.clone();
             let tx = self.db.transaction()?;
+            if installing {
+                let snap = ready.snapshot();
+                checkpoint::validate(snap, self.validator)?;
+                if !ready.hs().is_some_and(|hs| hs.commit >= snap.get_metadata().index) {
+                    return Err("missing snapshot commit".into());
+                }
+                checkpoint::persist(&tx, snap)?;
+                tx.execute("DELETE FROM log", [])?;
+            }
             if let Some(first) = ready.entries().first() {
                 tx.execute("DELETE FROM log WHERE idx>=?", [first.index])?;
                 for e in ready.entries() {
@@ -137,7 +172,11 @@ impl Voter {
             }
             tx.commit()?;
             {
-                let mut core = storage.wl();
+                let mut core = storage.log.wl();
+                if installing {
+                    core.apply_snapshot(ready.snapshot().clone())?;
+                    *storage.saved.write().unwrap() = ready.snapshot().clone();
+                }
                 core.append(ready.entries())?;
                 if let Some(h) = ready.hs() {
                     core.set_hardstate(h.clone());
@@ -147,7 +186,7 @@ impl Voter {
             out.extend(ready.take_persisted_messages());
             let mut light = self.node.advance(ready);
             if let Some(commit) = light.commit_index() {
-                let mut core = storage.wl();
+                let mut core = storage.log.wl();
                 let mut hs = core.hard_state().clone();
                 hs.commit = commit;
                 self.db
@@ -165,7 +204,10 @@ impl Voter {
         if self.failed {
             return Err("voter needs recovery".into());
         }
-        let end = self.node.raft.raft_log.store.rl().hard_state().commit;
+        if after < self.checkpoint_index() {
+            return Err("restore checkpoint before replay".into());
+        }
+        let end = self.node.raft.raft_log.store.log.rl().hard_state().commit;
         let mut stmt = self
             .db
             .prepare("SELECT body FROM log WHERE idx>? AND idx<=? ORDER BY idx LIMIT 256")?;
