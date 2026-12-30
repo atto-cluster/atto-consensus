@@ -1,5 +1,5 @@
 use super::{Event, Frame, Kind, Permit};
-use atto_messaging::{credits::Credits, Error};
+use atto_messaging::{credits::{Credits, Grants}, Error};
 use atto_wire::v2::{Offer, Request};
 use std::{
     io::{self, Read, Write},
@@ -44,6 +44,7 @@ pub fn serve(
     mut io: impl Read + Write,
     tx: SyncSender<Event>,
     credits: Arc<Credits>,
+    grants: Arc<Grants>,
 ) -> io::Result<()> {
     // Legacy bounded lengths always begin with zero. Never downgrade a failed offer.
     let mut tag = [0];
@@ -97,7 +98,15 @@ pub fn serve(
                 continue;
             }
         };
-        if reserve {
+        let permit = if reserve {
+            let remaining = deadline.saturating_sub(now()).min(3000);
+            if remaining == 0 {
+                drop(permit);
+                reply(&mut io, &f, Kind::Full)?;
+                continue;
+            }
+            let expires = Instant::now() + Duration::from_millis(remaining);
+            let grant = grants.hold(f.epoch, expires, permit);
             reply(&mut io, &f, Kind::Admitted)?;
             let next = Request::read(1, &mut io)?;
             let mut identity = next.frame.clone();
@@ -106,7 +115,7 @@ pub fn serve(
                 return Err(invalid());
             }
             if next.cancel {
-                drop(permit);
+                drop(grant);
                 // No proposal. EOF ends this cancelled session.
                 return Ok(());
             }
@@ -114,7 +123,14 @@ pub fn serve(
                 return Err(invalid());
             }
             f = next.frame;
-        }
+            let Some(claimed) = grant.claim(Instant::now()) else {
+                reply(&mut io, &f, Kind::Full)?;
+                continue;
+            };
+            claimed
+        } else {
+            permit
+        };
         submit(&mut io, &tx, f, permit, deadline)?;
     }
 }

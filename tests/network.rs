@@ -160,7 +160,7 @@ fn quorum_restart() {
         }
         Some(data)
     };
-    let mut proxy = atto_consensus::client::CounterProxy::new(
+    let mut proxy = atto_consensus::client::CounterProxy::with_credits(
         peers.clone().try_into().unwrap(),
         Identity {
             ca: ca.der().to_vec(),
@@ -232,6 +232,26 @@ fn quorum_restart() {
     extra.frame.correlation = 1;
     extra.write(1, &mut waiting).unwrap();
     assert!(Frame::read(&mut waiting).is_err());
+    // Fill the sixteenth slot, then leave its stream open beyond the deadline.
+    let mut idle = session(first);
+    let mut silent = reserve(210);
+    silent.deadline_ms = deadline() - 9000;
+    silent.write(1, &mut idle).unwrap();
+    assert_eq!(Frame::read(&mut idle).unwrap().kind, Kind::Admitted);
+    old.write(&mut legacy).unwrap();
+    assert_eq!(Frame::read(&mut legacy).unwrap().kind, Kind::Full);
+    let mut replacement = session(first);
+    let next = reserve(211);
+    next.write(1, &mut replacement).unwrap();
+    assert_eq!(Frame::read(&mut replacement).unwrap().kind, Kind::Admitted);
+    assert!(deadline() - 10000 >= silent.deadline_ms);
+    silent.frame.payload = 99u64.to_be_bytes().to_vec();
+    silent.write(1, &mut idle).unwrap();
+    assert_eq!(Frame::read(&mut idle).unwrap().kind, Kind::Full);
+    old.write(&mut legacy).unwrap();
+    assert_eq!(Frame::read(&mut legacy).unwrap().kind, Kind::Full);
+    println!("idle grant reclaimed before socket close and late body rejected");
+    drop(replacement);
     let mut expired = reserve(300);
     expired.deadline_ms = 1;
     expired.frame.payload = 99u64.to_be_bytes().to_vec();
@@ -266,6 +286,13 @@ fn quorum_restart() {
     live.write(1, &mut owner).unwrap();
     assert_eq!(Frame::read(&mut owner).unwrap().kind, Kind::Processed);
     proxy.increment(2, 20, Duration::from_secs(15)).unwrap();
+    let mut v1 = open(second);
+    old.correlation = 2;
+    old.payload = 20u64.to_be_bytes().to_vec();
+    old.epoch = t2;
+    old.incarnation = second as u64 + 1;
+    old.write(&mut v1).unwrap();
+    assert_eq!(Frame::read(&mut v1).unwrap().kind, Kind::Processed);
     nodes[first] = launch(first);
     all(30);
     println!(
