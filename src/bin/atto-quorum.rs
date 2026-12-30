@@ -222,7 +222,7 @@ fn main() -> Result<()> {
         }
     }
     let (tx, rx) = mpsc::sync_channel(128);
-    let credits = Credits::new(16, 16 * 8);
+    let credits = Credits::new(16, 1024);
     let pool = credits.clone();
     let grants = Arc::new(Grants::default());
     let sessions = grants.clone();

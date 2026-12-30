@@ -372,6 +372,74 @@ fn quorum_restart() {
     if !mixed() {
         println!("full restart, all replicas converged at 70");
     }
+    // 100,000 distinct delivery IDs in 782 replicated batches. No per-ID
+    // network throughput claim. Stop the leader halfway through the run.
+    let baseline = if mixed() { 81u64 } else { 70u64 };
+    let mut expected = baseline;
+    let mut batches = 0;
+    let mut next_id = 141u64;
+    let mut cluster = _restarted;
+    let (mut leader, mut epoch) = proxy.increment(140, 0, Duration::from_secs(20)).unwrap();
+    let mut previous = None;
+    for half in 0..2 {
+        let mut io = open(leader as usize - 1);
+        let hello = Offer { min: 2, max: 2, schema: 2 };
+        hello.write(&mut io).unwrap();
+        assert_eq!(Offer::read(&mut io).unwrap(), hello);
+        let stop = next_id + 50000;
+        while next_id < stop {
+            let end = (next_id + 128).min(stop);
+            let mut req = reserve(next_id);
+            req.frame.schema = 2;
+            req.frame.incarnation = leader;
+            req.frame.epoch = epoch;
+            for id in next_id..end {
+                let delta = id * 17 + 1;
+                req.frame.payload.extend(delta.to_be_bytes());
+                expected += delta;
+            }
+            req.write(2, &mut io).unwrap();
+            let mut receipt = req.frame.clone();
+            receipt.payload.clear();
+            receipt.kind = Kind::Processed;
+            assert_eq!(Frame::read(&mut io).unwrap(), receipt);
+            next_id = end;
+            batches += 1;
+        }
+        if half == 0 {
+            all(expected);
+            let old = leader as usize - 1;
+            cluster[old] = None;
+            previous = Some(old);
+            let last = next_id - 1;
+            let route = proxy.increment(last, last * 17 + 1, Duration::from_secs(20)).unwrap();
+            assert_ne!(leader, route.0);
+            assert!(epoch < route.1);
+            (leader, epoch) = route;
+        }
+    }
+    let old = previous.unwrap();
+    cluster[old] = launch(old);
+    all(expected);
+    assert_eq!(next_id, 100141);
+    assert_eq!(batches, 782);
+    drop(cluster);
+    let mut max_bytes = 0;
+    for i in 0..5 {
+        let file = path(i).join("raft.db");
+        let db = rusqlite::Connection::open(&file).unwrap();
+        let tail: u64 = db.query_row("SELECT count(*) FROM log", [], |r| r.get(0)).unwrap();
+        let size: u64 = db.query_row("SELECT length(body) FROM checkpoint", [], |r| r.get(0)).unwrap();
+        assert!(tail < 64, "suffix {tail}");
+        assert!((16428..=17000).contains(&size), "checkpoint {size}");
+        max_bytes = max_bytes.max(file.metadata().unwrap().len());
+    }
+    assert!(max_bytes <= 2 * 1024 * 1024, "unexpected DB growth {max_bytes}");
+    let _cold: Vec<_> = (0..5).map(launch).collect();
+    let last = next_id - 1;
+    proxy.increment(last, last * 17 + 1, Duration::from_secs(25)).unwrap();
+    all(expected);
+    println!("100000 increments, {batches} batches, recovered total {expected}, maximum SQLite bytes {max_bytes}");
 }
 
 #[cfg(not(feature = "guest-check"))]
