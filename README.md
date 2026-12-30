@@ -161,3 +161,10 @@ The five lines of peers may contain socket addresses or DNS names with ports.
 Each outgoing link resolves again on reconnect and requires the configured
 voter certificate for that slot. The local bind resolves at startup. Changing
 DNS does not change voting rights or transfer a bucket.
+
+PairedProxy::send_batch accepts 1–16 distinct (actor, sequence, value) triples.
+Both groups can progress concurrently. The outer result reports input or worker
+failure. The inner results follow caller order with independent voter and term
+receipts. A lost response may cause replay of the same triple. Preserve the
+single-sender sequence per actor until an uncertain outcome is resolved.
+The retry budget does not interrupt a blocking connect or read.
