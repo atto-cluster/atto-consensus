@@ -5,7 +5,19 @@ use atto_node::guest::{Program, Reducer};
 
 pub const IDS: [u64; 4] = [4, 5, 6, 7];
 
-struct Fold;
+pub struct Fold;
+pub type Keyed = atto_node::virtual_actor::Virtual<Reducer<Fold>>;
+pub fn is_keyed(actor: u64) -> bool { (8..=263).contains(&actor) }
+
+pub fn aggregate(keys: &Keyed) -> [u64; 2] {
+    let mut count = 0;
+    let mut sum = 0u64;
+    for key in keys.ids() {
+        count += 1;
+        sum = sum.wrapping_add(word(&keys.state(key).unwrap()));
+    }
+    [count, sum]
+}
 impl Program for Fold {
     const SCHEMA: u64 = 701;
     const SOURCE: &'static str = include_str!("../guests/fold.atto");
@@ -49,7 +61,7 @@ pub fn schema(id: u64) -> Option<u64> {
         4 => Some(Register::SCHEMA),
         5 => Some(Peak::SCHEMA),
         6 => Some(Sum::SCHEMA),
-        7 => Some(Fold::SCHEMA),
+        7..=263 => Some(Fold::SCHEMA),
         _ => None,
     }
 }

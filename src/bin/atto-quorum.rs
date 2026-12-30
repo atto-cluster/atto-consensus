@@ -34,7 +34,7 @@ const CLIENT: u64 = 7;
 enum Event {
     Transfer(u64, u64, SyncSender<bool>),
     Peer(u64, Box<Message>),
-    Inspect(SyncSender<[u64; 8]>),
+    Inspect(SyncSender<[u64; 10]>),
     Request(Frame, SyncSender<Kind>, Permit, u64),
 }
 fn handle(group: Option<u16>, id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
@@ -338,10 +338,11 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
                 let _ = v.step(peer, *msg);
             }
             Ok(Event::Inspect(reply)) => {
+                let [keys, checksum] = actors::aggregate(&actor.keyed);
                 let [register, peak, sum, fold] = actors::values(&actor.actors);
                 let _ = reply.try_send([
                     u64::from(authorized), v.term(), actor.applied, actor.total,
-                    register, peak, sum, fold,
+                    register, peak, sum, fold, keys, checksum,
                 ]);
             }
             Ok(Event::Request(f, reply, permit, deadline)) => {

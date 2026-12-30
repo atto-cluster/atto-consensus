@@ -8,6 +8,7 @@ const MAGIC: &[u8] = b"ATTOCTR1";
 
 pub struct Counter {
     pub actors: atto_node::Host,
+    pub keyed: super::actors::Keyed,
     pub owner: TermOwner,
     pub applied: u64,
     pub total: u64,
@@ -74,10 +75,13 @@ impl Counter {
 
     pub fn image(&self) -> Vec<u8> {
         let core = self.counter_image();
-        let mut out = b"ATTOSHR2".to_vec();
+        let mut out = b"ATTOSHR3".to_vec();
         out.extend((core.len() as u32).to_be_bytes());
         out.extend(core);
-        out.extend(self.actors.image());
+        let fixed = self.actors.image();
+        out.extend((fixed.len() as u32).to_be_bytes());
+        out.extend(fixed);
+        out.extend(self.keyed.image());
         out.extend(crc32fast::hash(&out).to_be_bytes());
         out
     }
@@ -107,7 +111,8 @@ impl Counter {
 
     pub fn decode(index: u64, bytes: &[u8]) -> Option<Self> {
         let legacy = bytes.starts_with(b"ATTOSHR1");
-        if !legacy && !bytes.starts_with(b"ATTOSHR2") {
+        let virtuals = bytes.starts_with(b"ATTOSHR3");
+        if !legacy && !virtuals && !bytes.starts_with(b"ATTOSHR2") {
             return Self::decode_counter(index, bytes);
         }
         if !(16..=65536).contains(&bytes.len()) { return None; }
@@ -117,6 +122,17 @@ impl Counter {
         if len > body.len() - 12 { return None; }
         let (core, actors) = body[12..].split_at(len);
         let mut restored = Self::decode_counter(index, core)?;
+        let actors = if virtuals {
+            let len = u32::from_be_bytes(actors.get(..4)?.try_into().ok()?) as usize;
+            let rest = &actors[4..];
+            if len > rest.len() { return None; }
+            let (fixed, cold) = rest.split_at(len);
+            if !restored.keyed.restore(cold)
+                || restored.keyed.ids().any(|id| !super::actors::is_keyed(id)) {
+                return None;
+            }
+            fixed
+        } else { actors };
         if legacy {
             let mut previous = super::actors::legacy();
             if !previous.restore(actors) || !super::actors::upgrade(&mut previous) { return None; }
@@ -164,7 +180,7 @@ impl Counter {
         if sum > total || (retired == 0 && sum != total) || (retired != 0 && seen.len() != KEEP) {
             return None;
         }
-        Some(Self { actors: super::actors::bind(), owner, applied: index, total, retired, seen, bounded: true })
+        Some(Self { actors: super::actors::bind(), keyed: Default::default(), owner, applied: index, total, retired, seen, bounded: true })
     }
 }
 
@@ -185,7 +201,7 @@ mod tests {
             c.applied = i;
         }
         let mut bytes = c.image();
-        assert_eq!(bytes.len(), 16428 + 16 + 8 + 4 * 48);
+        assert_eq!(bytes.len(), 16428 + 16 + 8 + 4 * 48 + 12);
         assert!(!Counter::valid(99999, &bytes));
         let mut restored = Counter::decode(100000, &bytes).unwrap();
         bytes[22] ^= 1;
@@ -212,7 +228,7 @@ use atto_registry::term_owner::TermOwner;
 impl Default for Counter {
     fn default() -> Self {
         Self {
-            actors: super::actors::bind(), owner: TermOwner::new(3),
+            actors: super::actors::bind(), keyed: Default::default(), owner: TermOwner::new(3),
             applied: 0, total: 0, retired: 0, seen: BTreeMap::new(), bounded: false,
         }
     }
@@ -259,7 +275,14 @@ impl Counter {
                 use atto_node::Outcome;
                 let id = word(&data[34..]);
                 let schema = super::actors::schema(id).ok_or("unknown durable binding")?;
-                match self.actors.deliver(id, schema, word(&data[18..]), word(&data[26..])) {
+                let seq = word(&data[18..]);
+                let message = word(&data[26..]);
+                let outcome = if super::actors::is_keyed(id) {
+                    self.keyed.deliver(id, seq, message)
+                } else {
+                    self.actors.deliver(id, schema, seq, message)
+                };
+                match outcome {
                     Outcome::Applied => {
                         self.bounded = true;
                         self.trim();
@@ -313,4 +336,32 @@ fn old_shard_images_preserve_sequences_and_initialize_only_the_new_binding() {
     assert_eq!(super::actors::values(&restored.actors), [0,0,17,0]);
     assert_eq!(restored.actors.deliver(7, 701, 1, 9), atto_node::Outcome::Applied);
     assert_eq!(super::actors::values(&restored.actors), [0,0,17,9]);
+}
+
+#[test]
+fn virtual_keys_restore_independent_sequences_and_expire_hot_state() {
+    let mut c = Counter::default();
+    c.committed(7, &assignment(2, 7)).unwrap();
+    let command = |key: u64, seq: u64, m: u64| {
+        let mut cmd = fenced(2, 7, seq, &m.to_be_bytes());
+        cmd[0] = 4;
+        cmd[17] = 3;
+        cmd.extend(key.to_be_bytes());
+        cmd
+    };
+    for id in 8..=263 {
+        assert_eq!(c.committed(7, &command(id,1,id)), Ok(Effect::New));
+    }
+    c.applied = 257;
+    let image = c.image();
+    assert!(image.len() < 65536);
+    let mut r = Counter::decode(257, &image).unwrap();
+    for id in (8..=263).rev() {
+        let cmd = command(id,1,id);
+        assert_eq!(r.committed(7, &cmd), Ok(Effect::Duplicate));
+        assert_eq!(r.committed(7, &command(id,2,3)), Ok(Effect::New));
+        assert_eq!(r.keyed.state(id).unwrap(), (id*2 + 3).to_be_bytes());
+    }
+    assert_eq!(r.committed(8, &command(8,3,1)), Ok(Effect::Conflict));
+    assert_eq!(r.keyed.state(8).unwrap(), 19u64.to_be_bytes());
 }
