@@ -2,6 +2,9 @@
 //! from committed entries in the local persistent Raft log.
 #[path = "../decision.rs"]
 mod decision;
+#[path = "../counter.rs"]
+mod counter;
+use counter::Counter;
 #[path = "../admission.rs"]
 mod admission;
 use atto_messaging::credits::{Credits, Grants, Permit};
@@ -15,7 +18,7 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, SyncSender},
         Arc,
     },
@@ -56,7 +59,7 @@ fn handle(id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io
             let mut bytes = vec![0; size];
             io.read_exact(&mut bytes)?;
             let msg = Message::parse_from_bytes(&bytes).map_err(|_| invalid())?;
-            if msg.from != peer || msg.has_snapshot() {
+            if msg.from != peer {
                 return Err(invalid());
             }
             tx.try_send(Event::Peer(peer, Box::new(msg)))
@@ -67,7 +70,8 @@ fn handle(id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io
     }
 }
 struct Link {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<(Vec<u8>, bool)>,
+    snapshot: Arc<AtomicU8>,
     down: Arc<AtomicBool>,
 }
 fn exchange(io: &mut (impl Read + Write), packet: &[u8]) -> io::Result<()> {
@@ -82,12 +86,14 @@ fn exchange(io: &mut (impl Read + Write), packet: &[u8]) -> io::Result<()> {
     Ok(())
 }
 fn link(to: u64, addr: SocketAddr, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin: Vec<u8>) -> Link {
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
+    let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(32);
+    let snapshot = Arc::new(AtomicU8::new(0));
+    let completion = snapshot.clone();
     let down = Arc::new(AtomicBool::new(false));
     let signal = down.clone();
     thread::spawn(move || {
         let mut session = None;
-        for packet in rx {
+        for (packet, transferring) in rx {
             if session.is_none() {
                 session = connect(
                     addr,
@@ -104,37 +110,43 @@ fn link(to: u64, addr: SocketAddr, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin
                         .is_some_and(|leaf| leaf.as_ref() == pin.as_slice())
                 });
             }
-            if !session
+            let success = session
                 .as_mut()
-                .is_some_and(|s| exchange(s, &packet).is_ok())
-            {
+                .is_some_and(|s| exchange(s, &packet).is_ok());
+            if transferring {
+                completion.store(if success { 1 } else { 2 }, Ordering::Release);
+            }
+            if !success {
                 session = None;
                 signal.store(true, Ordering::Release);
                 thread::sleep(TICK);
             }
         }
     });
-    Link { tx, down }
-}
-#[derive(Default)]
-struct Counter {
-    applied: u64,
-    total: u64,
-    seen: BTreeMap<u64, u64>,
+    Link { tx, down, snapshot }
 }
 struct Pending {
     _permit: Permit,
     term: u64,
     id: u64,
-    value: u64,
+    command: Vec<u8>,
     reply: SyncSender<Kind>,
     until: Instant,
 }
 impl Counter {
-    fn replay(&mut self, v: &Voter, pending: &mut BTreeMap<u64, Pending>) -> Result<()> {
+    fn replay(&mut self, v: &mut Voter, pending: &mut BTreeMap<u64, Pending>) -> Result<()> {
+        if self.applied < v.checkpoint_index() {
+            let (index, data) = v.checkpoint_data()?;
+            *self = Counter::decode(index, &data).ok_or("bad counter checkpoint")?;
+            pending.clear();
+            eprintln!("restored checkpoint at {index}");
+        }
         loop {
             let page = v.committed(self.applied)?;
             if page.is_empty() {
+                if self.bounded && self.applied - v.checkpoint_index() >= 64 {
+                    v.checkpoint(self.applied, self.image())?;
+                }
                 return Ok(());
             }
             for (idx, data) in page {
@@ -145,19 +157,14 @@ impl Counter {
                 if data.is_empty() {
                     continue;
                 }
-                if data.len() != 16 {
-                    return Err("unexpected counter command".into());
-                }
-                let id = u64::from_be_bytes(data[..8].try_into()?);
-                let value = u64::from_be_bytes(data[8..].try_into()?);
-                let (next, result) =
-                    decision::apply(self.total, self.seen.get(&id).copied(), value);
-                if result == decision::Effect::New {
-                    self.seen.insert(id, value);
-                    self.total = next;
-                }
+                let result = self.apply_command(&data)?;
                 if let Some(p) = pending.remove(&idx) {
-                    if decision::confirm(result, (p.term, p.id, p.value), (v.term(), id, value)) {
+                    let id = u64::from_be_bytes(data[1..9].try_into()?);
+                    let expected = u64::from_be_bytes(p.command[9..17].try_into()?);
+                    if p.command == data && decision::confirm(
+                        result, (p.term, p.id, expected),
+                        (v.term(), id, u64::from_be_bytes(data[9..17].try_into()?)),
+                    ) {
                         let _ = p.reply.try_send(Kind::Processed);
                     }
                 }
@@ -193,10 +200,10 @@ fn main() -> Result<()> {
             .map_err(|e| e.to_string())?,
     );
     let socket = TcpListener::bind(peers[id as usize - 1])?;
-    let mut v = Voter::open(id, "raft.db".as_ref())?;
+    let mut v = Voter::open_with(id, "raft.db".as_ref(), Some(Counter::valid))?;
     let mut pending = BTreeMap::new();
     let mut actor = Counter::default();
-    actor.replay(&v, &mut pending)?;
+    actor.replay(&mut v, &mut pending)?;
     let mut links = BTreeMap::new();
     for (i, addr) in peers.into_iter().enumerate() {
         let to = i as u64 + 1;
@@ -244,6 +251,10 @@ fn main() -> Result<()> {
             grants.reap(v.leader().then_some(v.term()), Instant::now());
             next = Instant::now() + TICK;
             for (&to, l) in &links {
+                let sent = l.snapshot.swap(0, Ordering::AcqRel);
+                if sent != 0 {
+                    v.report_transfer(to, sent == 1);
+                }
                 if l.down.swap(false, Ordering::AcqRel) {
                     v.unreachable(to)
                 }
@@ -254,12 +265,14 @@ fn main() -> Result<()> {
         for m in v.flush()? {
             if let Some(l) = links.get(&m.to) {
                 let bytes = m.write_to_bytes()?;
-                if bytes.len() > MAX_PACKET || l.tx.try_send(bytes).is_err() {
+                let snapshot = m.has_snapshot();
+                if bytes.len() > MAX_PACKET || l.tx.try_send((bytes, snapshot)).is_err() {
+                    if snapshot { v.report_transfer(m.to, false); }
                     v.unreachable(m.to)
                 }
             }
         }
-        actor.replay(&v, &mut pending)?;
+        actor.replay(&mut v, &mut pending)?;
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Event::Peer(peer, msg)) => {
                 let _ = v.step(peer, *msg);
@@ -277,10 +290,11 @@ fn main() -> Result<()> {
                     let _ = reply.try_send(Kind::Full);
                     continue;
                 }
-                let mut data = f.correlation.to_be_bytes().to_vec();
+                let mut data = vec![1];
+                data.extend(f.correlation.to_be_bytes());
                 data.extend(&f.payload);
                 let before = v.last_index();
-                v.propose(data)?;
+                v.propose(data.clone())?;
                 if v.last_index() > before {
                     pending.insert(
                         v.last_index(),
@@ -288,7 +302,7 @@ fn main() -> Result<()> {
                             _permit: permit,
                             term: v.term(),
                             id: f.correlation,
-                            value: u64::from_be_bytes(f.payload[..].try_into()?),
+                            command: data,
                             reply,
                             until: Instant::now() + Duration::from_secs(3),
                         },
