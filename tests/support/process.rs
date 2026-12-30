@@ -25,9 +25,12 @@ pub fn native(id: usize) -> bool {
     mixed() && id <= 2
 }
 pub fn start(dir: &Path, id: usize, addr: SocketAddr, paired: bool) -> Node {
+    spawn_voter(dir, id, addr, paired.then_some("--paired"))
+}
+pub fn spawn_voter(dir: &Path, id: usize, addr: SocketAddr, mode: Option<&str>) -> Node {
     let mut container = None;
     let mut cmd = if let Some(net) = std::env::var("ATTO_BRIDGE").ok().filter(|_| !native(id)) {
-        let name = format!("{net}-{id}");
+        let name = format!("{net}-{id}{}", mode.filter(|s| *s != "--paired").unwrap_or(""));
         let mut c = Command::new("docker");
         #[cfg(unix)]
         let user = {
@@ -63,7 +66,7 @@ pub fn start(dir: &Path, id: usize, addr: SocketAddr, paired: bool) -> Node {
         Command::new(env!("CARGO_BIN_EXE_atto-quorum"))
     };
     cmd.arg(id.to_string());
-    if paired { cmd.arg("--paired"); }
+    if let Some(flag) = mode { cmd.arg(flag); }
     let child = cmd.current_dir(dir).spawn().unwrap();
     println!(
         "voter={id} addr={addr} pid={} container={container:?}",

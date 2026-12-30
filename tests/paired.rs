@@ -13,12 +13,15 @@ struct Group {
 
 impl Group {
     fn new(root: &Path, group: usize, held: &mut Vec<TcpListener>) -> Self {
+        Self::provision(root, group, held, false)
+    }
+    fn provision(root: &Path, group: usize, held: &mut Vec<TcpListener>, split: bool) -> Self {
         use rcgen::*;
         let mut p = CertificateParams::default();
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().unwrap();
         let ca = p.self_signed(&key).unwrap();
-        let ids: Vec<_> = (1..=8).map(|id| {
+        let ids: Vec<_> = (1..=if split && group == 0 { 13 } else { 8 }).map(|id| {
             let k = KeyPair::generate().unwrap();
             let name = format!("voter-{id}.test");
             let mut p = CertificateParams::new(vec![name.clone()]).unwrap();
@@ -30,7 +33,7 @@ impl Group {
                 if native(i+1) {
                     format!("172.29.156.1:{}", 17601 + i + group*10).parse().unwrap()
                 } else {
-                    format!("172.29.156.{}:{}", i+11, 7500 + group).parse().unwrap()
+                    format!("172.29.156.{}:{}", i+11 + if split { 10*group } else { 0 }, 7500 + group).parse().unwrap()
                 }
             } else {
                 let socket = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -254,6 +257,7 @@ fn paired_groups_move_and_recover_independently() {
 
     drop(_restored);
     qualify_empty_pair();
+    disjoint_groups();
 }
 
 fn qualify_empty_pair() {
@@ -285,4 +289,72 @@ fn qualify_empty_pair() {
         assert!(!check("--move-on-empty-cluster"));
         assert!(check("--local-fixture"));
     }
+}
+
+fn disjoint_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut held = vec![];
+    let source = Group::provision(dir.path(), 0, &mut held, true);
+    let target = Group::provision(dir.path(), 1, &mut held, true);
+    let path = |i: usize, g: usize| dir.path().join(i.to_string()).join(format!("group-{g}"));
+    for i in 0..5 {
+        for side in 0..2 {
+            let here = path(i, side);
+            let other = if side == 0 { &target } else { &source };
+            let peer = here.join("remote");
+            fs::create_dir(&peer).unwrap();
+            fs::write(peer.join("ca.der"), &other.ca).unwrap();
+            fs::write(peer.join("peers"), other.peers.iter().map(ToString::to_string)
+                .collect::<Vec<_>>().join("\n")).unwrap();
+            for j in 1..=8 {
+                fs::write(peer.join(format!("{j}.der")), &other.ids[j-1].0).unwrap();
+            }
+            fs::create_dir(here.join("readers")).unwrap();
+            for j in 1..=5 {
+                fs::write(here.join(format!("readers/{j}.der")), &source.ids[7+j].0).unwrap();
+            }
+            if side == 1 { fs::write(here.join("reader.key.der"), &source.ids[8+i].1).unwrap(); }
+        }
+    }
+    drop(held);
+    let start_group = |side: usize| {
+        let (group, mode) = if side == 0 { (&source, "--source") } else { (&target, "--destination") };
+        (0..5).map(|i| process::spawn_voter(&path(i, side), i+1, group.peers[i], Some(mode)))
+            .collect::<Vec<_>>()
+    };
+    let src = start_group(0);
+    let dst = start_group(1);
+    let budget = Duration::from_secs(35);
+    let new_proxy = || PairedProxy::new([source.proxy(), target.proxy()]);
+    let mut proxy = new_proxy();
+    let (leader, term) = proxy.send(8, 1, 11, budget).unwrap();
+    proxy.send(262, 1, 5, budget).unwrap();
+    proxy.send(9, 1, 4, budget).unwrap();
+    let agree = |group: &Group, count, total| wait("disjoint group convergence", || {
+        (0..5).all(|i| group.status(i).is_some_and(|s| s[8] == count && s[9] == total)).then_some(())
+    });
+    agree(&source, 2, 16);
+    agree(&target, 1, 4);
+    // No destination quorum exists at the time of either source barrier.
+    drop(dst);
+    assert!(source.freeze(leader, term, 8));
+    assert!(source.freeze(leader, term, 262));
+    agree(&source, 0, 0);
+    drop(src);
+    let src = start_group(0);
+    let dst = start_group(1);
+    agree(&target, 3, 20);
+    drop(src);
+    let batch = proxy.send_batch(&[(8,1,11), (9,2,3), (262,2,1)], budget).unwrap();
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(Result::is_ok));
+    agree(&target, 3, 33);
+    drop(dst);
+    let _dst = start_group(1);
+    let mut fresh = new_proxy();
+    fresh.send(8, 1, 11, budget).unwrap();
+    fresh.send(8, 2, 3, budget).unwrap();
+    fresh.send(262, 2, 1, budget).unwrap();
+    agree(&target, 3, 47);
+    println!("disjoint groups: 10 voters, two transferred keys, source offline, cold destination and fresh Proxy");
 }
