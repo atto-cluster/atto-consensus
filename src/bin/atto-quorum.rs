@@ -18,7 +18,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::TcpListener,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, SyncSender},
@@ -99,7 +99,7 @@ fn exchange(io: &mut (impl Read + Write), packet: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
-fn link(to: u64, addr: SocketAddr, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin: Vec<u8>) -> Link {
+fn link(to: u64, seed: atto_discovery::seeds::Seed, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin: Vec<u8>) -> Link {
     let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(32);
     let snapshot = Arc::new(AtomicU8::new(0));
     let completion = snapshot.clone();
@@ -109,7 +109,7 @@ fn link(to: u64, addr: SocketAddr, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin
         let mut session = None;
         for (packet, transferring) in rx {
             if session.is_none() {
-                session = connect(
+                session = seed.select(|addr| connect(
                     addr,
                     format!("voter-{to}.test"),
                     ca.clone(),
@@ -122,7 +122,7 @@ fn link(to: u64, addr: SocketAddr, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin
                         .peer_certificates()
                         .and_then(|c| c.first())
                         .is_some_and(|leaf| leaf.as_ref() == pin.as_slice())
-                });
+                }));
             }
             let success = session
                 .as_mut()
@@ -216,10 +216,7 @@ fn main() -> Result<()> {
 }
 
 fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
-    let peers: Vec<SocketAddr> = fs::read_to_string(dir.join("peers"))?
-        .lines()
-        .map(str::parse)
-        .collect::<std::result::Result<_, _>>()?;
+    let peers = atto_discovery::seeds::voters(&fs::read_to_string(dir.join("peers"))?)?;
     if !(1..=5).contains(&id) || peers.len() != 5 {
         return Err("expected five peers".into());
     }
@@ -238,7 +235,7 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
         Listener::with_peers(ca.clone(), cert.clone(), key.clone(), pins)
             .map_err(|e| e.to_string())?,
     );
-    let socket = TcpListener::bind(peers[id as usize - 1])?;
+    let socket = TcpListener::bind(peers[id as usize - 1].resolve()?.as_slice())?;
     let mut v = Voter::open_scoped(id, &dir.join("raft.db"), Some(Counter::valid), group)?;
     let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
     let mut actor = Counter::default();

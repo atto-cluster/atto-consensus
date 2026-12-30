@@ -47,7 +47,11 @@ impl Group {
             for (j, (cert, _)) in ids.iter().enumerate() {
                 fs::write(dir.join(format!("{}.der", j+1)), cert).unwrap();
             }
-            fs::write(dir.join("peers"), peers.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+            fs::write(dir.join("peers"), peers.iter().enumerate().map(|(slot, addr)| {
+                if slot != i && addr.ip().is_loopback() {
+                    format!("localhost:{}", addr.port())
+                } else { addr.to_string() }
+            }).collect::<Vec<_>>().join("\n")).unwrap();
         }
         Self { peers, ca: ca.der().to_vec(), ids }
     }
@@ -108,9 +112,21 @@ fn paired_groups_move_and_recover_independently() {
         a.ca.clone(), wrong.leaf, wrong.key) {
         assert!(stream.read_exact(&mut [0u8; 8]).is_err());
     }
-    for id in 8..=263 {
-        proxy.send(id, 1, id, budget).unwrap();
+    use atto_transport::pipeline::{Pipeline, Kind as Receipt};
+    for (group, route, first) in [(&a, (old, epoch), 8u64), (&b, stable, 9u64)] {
+        let mut pipe = Pipeline::open(group.peers[route.0 as usize - 1],
+            group.identity(7), route.0, route.1).unwrap();
+        for base in (first..=263).step_by(32) {
+            let batch: Vec<_> = (0..16).map(|i| {
+                let id = base + 2*i;
+                (id, 1, id)
+            }).collect();
+            assert_eq!(pipe.send(&batch, u64::MAX).unwrap(), vec![Receipt::Processed; 16]);
+        }
+        assert_eq!(pipe.send(&[(first, 1, first), (first+1, 1, first+1)], u64::MAX).unwrap(),
+            vec![Receipt::Processed, Receipt::Stale]);
     }
+    println!("flight delivery verified for 256 keys across two groups");
     let target = (1..=5).find(|&n| n != old && n != stable.0).unwrap();
     let mut misrouted = ActorPool::new(vec![7], 2, 3, a.identity(7)).unwrap();
     assert!(misrouted.install(epoch, old, vec![(a.peers[old as usize-1], format!("voter-{old}.test"))]));

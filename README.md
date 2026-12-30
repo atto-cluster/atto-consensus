@@ -148,3 +148,16 @@ Only the separately pinned operator certificate 8 can initiate a transfer. On a 
 IDs 8 through 263 activate separate Fold instances on their first successful delivery. The same schema 3 Proxy sends sequence 1 per key, then consecutive IDs. Each group keeps a single hot keyed instance. Switching keys passivates the previous instance to an in-memory record with its sequence, last message and state. The Raft log and ATTOSHR3 checkpoints supply durability. Passivation never retires a delivery receipt. The keyed section is limited to 32 KiB. Older shard images initialize an empty keyed section.
 
 Monitor words nine and ten provide the local key count and wrapping sum of values for diagnostic checks. These are not linearizable reads. New keyed IDs require upgrading every voter before first use.
+
+### Parallel actor requests and reconnects
+
+Schema 4 admits 1–16 distinct actors per flight on one authenticated session.
+Each command spends its own credit and commits independently using the schema 3
+state transition. Receipts may arrive out of order. A partial response leaves
+outstanding effects uncertain. Resolve the leader and retry identical triples
+before advancing the sequence. The flight has no atomic commit guarantee.
+
+The five lines of peers may contain socket addresses or DNS names with ports.
+Each outgoing link resolves again on reconnect and requires the configured
+voter certificate for that slot. The local bind resolves at startup. Changing
+DNS does not change voting rights or transfer a bucket.
