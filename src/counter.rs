@@ -7,6 +7,7 @@ const KEEP: usize = 1024;
 const MAGIC: &[u8] = b"ATTOCTR1";
 
 pub struct Counter {
+    pub actors: atto_node::Host,
     pub owner: TermOwner,
     pub applied: u64,
     pub total: u64,
@@ -72,6 +73,16 @@ impl Counter {
     }
 
     pub fn image(&self) -> Vec<u8> {
+        let core = self.counter_image();
+        let mut out = b"ATTOSHR1".to_vec();
+        out.extend((core.len() as u32).to_be_bytes());
+        out.extend(core);
+        out.extend(self.actors.image());
+        out.extend(crc32fast::hash(&out).to_be_bytes());
+        out
+    }
+
+    fn counter_image(&self) -> Vec<u8> {
         assert!(self.bounded && self.seen.len() <= KEEP);
         let mut out = MAGIC.to_vec();
         for n in [self.applied, self.total, self.retired, self.seen.len() as u64] {
@@ -95,6 +106,21 @@ impl Counter {
     }
 
     pub fn decode(index: u64, bytes: &[u8]) -> Option<Self> {
+        if !bytes.starts_with(b"ATTOSHR1") {
+            return Self::decode_counter(index, bytes);
+        }
+        if !(16..=65536).contains(&bytes.len()) { return None; }
+        let (body, crc) = bytes.split_at(bytes.len() - 4);
+        if crc32fast::hash(body).to_be_bytes() != crc { return None; }
+        let len = u32::from_be_bytes(body[8..12].try_into().ok()?) as usize;
+        if len > body.len() - 12 { return None; }
+        let (core, actors) = body[12..].split_at(len);
+        let mut restored = Self::decode_counter(index, core)?;
+        if !restored.actors.restore(actors) { return None; }
+        Some(restored)
+    }
+
+    fn decode_counter(index: u64, bytes: &[u8]) -> Option<Self> {
         let fenced = bytes.starts_with(b"ATTOCTR2");
         if !(44..=60 + KEEP * 16).contains(&bytes.len()) || !(fenced || bytes.starts_with(MAGIC))
             || index == 0 || word(&bytes[8..]) != index {
@@ -133,7 +159,7 @@ impl Counter {
         if sum > total || (retired == 0 && sum != total) || (retired != 0 && seen.len() != KEEP) {
             return None;
         }
-        Some(Self { owner, applied: index, total, retired, seen, bounded: true })
+        Some(Self { actors: super::actors::bind(), owner, applied: index, total, retired, seen, bounded: true })
     }
 }
 
@@ -154,7 +180,7 @@ mod tests {
             c.applied = i;
         }
         let mut bytes = c.image();
-        assert_eq!(bytes.len(), 16428);
+        assert_eq!(bytes.len(), 16428 + 16 + 8 + 3 * 48);
         assert!(!Counter::valid(99999, &bytes));
         let mut restored = Counter::decode(100000, &bytes).unwrap();
         bytes[22] ^= 1;
@@ -181,7 +207,7 @@ use atto_registry::term_owner::TermOwner;
 impl Default for Counter {
     fn default() -> Self {
         Self {
-            owner: TermOwner::new(3),
+            actors: super::actors::bind(), owner: TermOwner::new(3),
             applied: 0, total: 0, retired: 0, seen: BTreeMap::new(), bounded: false,
         }
     }
@@ -222,6 +248,21 @@ impl Counter {
             2 if data.len() == 17 => {
                 self.owner.install(node, term);
                 Ok(Effect::Conflict) // administrative entries never acknowledge increments
+            }
+            4 if data.len() == 42 && data[17] == 3
+                && decision::authorized(self.owner.assignment(), node, epoch, term) => {
+                use atto_node::Outcome;
+                let id = word(&data[34..]);
+                let schema = super::actors::schema(id).ok_or("unknown durable binding")?;
+                match self.actors.deliver(id, schema, word(&data[18..]), word(&data[26..])) {
+                    Outcome::Applied => {
+                        self.bounded = true;
+                        self.trim();
+                        Ok(Effect::New)
+                    }
+                    Outcome::Duplicate => Ok(Effect::Duplicate),
+                    Outcome::Rejected => Ok(Effect::Conflict),
+                }
             }
             3 if decision::authorized(self.owner.assignment(), node, epoch, term) && data.get(17) == Some(&1)
                 && data.len() >= 34 => self.apply_command(&data[17..]),

@@ -4,6 +4,8 @@
 mod decision;
 #[path = "../counter.rs"]
 mod counter;
+#[path = "../actors.rs"]
+mod actors;
 use counter::Counter;
 #[path = "../admission.rs"]
 mod admission;
@@ -31,7 +33,7 @@ const STATUS: u64 = 6;
 const CLIENT: u64 = 7;
 enum Event {
     Peer(u64, Box<Message>),
-    Inspect(SyncSender<[u64; 4]>),
+    Inspect(SyncSender<[u64; 7]>),
     Request(Frame, SyncSender<Kind>, Permit, u64),
 }
 fn handle(id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
@@ -291,8 +293,11 @@ fn main() -> Result<()> {
                 let _ = v.step(peer, *msg);
             }
             Ok(Event::Inspect(reply)) => {
-                let _ =
-                    reply.try_send([u64::from(authorized), v.term(), actor.applied, actor.total]);
+                let [register, peak, sum] = actors::values(&actor.actors);
+                let _ = reply.try_send([
+                    u64::from(authorized), v.term(), actor.applied, actor.total,
+                    register, peak, sum,
+                ]);
             }
             Ok(Event::Request(f, reply, permit, deadline)) => {
                 if !authorized || f.epoch != v.term() || f.incarnation != id {
@@ -303,7 +308,12 @@ fn main() -> Result<()> {
                     let _ = reply.try_send(Kind::Full);
                     continue;
                 }
-                let data = counter::fenced(id, v.term(), f.correlation, &f.payload);
+                let mut data = counter::fenced(id, v.term(), f.correlation, &f.payload);
+                if f.schema == 3 {
+                    data[0] = 4;
+                    data[17] = 3;
+                    data.extend(f.actor.to_be_bytes());
+                }
                 let before = v.last_index();
                 v.propose(data.clone())?;
                 if v.last_index() > before {

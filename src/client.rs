@@ -2,7 +2,7 @@
 //! this specific state machine deduplicates the identical delivery ID/value.
 use atto_transport::{
     connect,
-    proxy::{Failure, Identity, Proxy, CreditProxy},
+    proxy::{Failure, Identity, Proxy, CreditProxy, ActorPool},
 };
 use wire_legacy::Kind;
 use std::{
@@ -14,6 +14,7 @@ use std::{
 enum Binding {
     Legacy(Proxy),
     Credit(CreditProxy),
+    Shard(ActorPool),
 }
 
 pub struct CounterProxy {
@@ -68,6 +69,7 @@ impl CounterProxy {
         let installed = match &mut self.binding {
             Binding::Legacy(p) => p.install(t, id, endpoints),
             Binding::Credit(p) => p.install(t, id, endpoints),
+            Binding::Shard(p) => p.install(t, id, endpoints),
         };
         if !installed {
             return false;
@@ -83,11 +85,17 @@ impl CounterProxy {
         delta: u64,
         budget: Duration,
     ) -> Result<(u64, u64), Failure> {
+        self.dispatch(3, delivery, delta, budget)
+    }
+
+    fn dispatch(&mut self, actor: u64, delivery: u64, delta: u64, budget: Duration)
+        -> Result<(u64, u64), Failure>
+    {
         if delivery == 0 {
             return Err(Failure::Invalid);
         }
         let start = Instant::now();
-        let deadline = if matches!(&self.binding, Binding::Credit(_)) {
+        let deadline = if !matches!(&self.binding, Binding::Legacy(_)) {
             let end = SystemTime::now().checked_add(budget).ok_or(Failure::Invalid)?;
             u64::try_from(end.duration_since(UNIX_EPOCH).map_err(|_| Failure::Invalid)?.as_millis())
                 .map_err(|_| Failure::Invalid)?
@@ -105,6 +113,7 @@ impl CounterProxy {
                 let result = match &mut self.binding {
                     Binding::Legacy(p) => p.send(1, delivery, delta.to_be_bytes().to_vec()),
                     Binding::Credit(p) => p.send(delivery, delta, deadline),
+                    Binding::Shard(p) => p.send(actor, delivery, delta, deadline),
                 };
                 match result {
                     Ok(Kind::Processed) => return Ok(self.route.unwrap()),
@@ -129,5 +138,23 @@ impl CounterProxy {
         } else {
             Failure::Unavailable
         })
+    }
+}
+
+/// A stable proxy to one shard. Sequence numbers are scoped to each actor.
+/// Resolve any uncertain outcome before issuing the next sequence on that actor.
+pub struct ActorProxy(CounterProxy);
+
+impl ActorProxy {
+    pub fn new(peers: [SocketAddr; 5], monitor: Identity, client: Identity) -> Self {
+        let pool = ActorPool::new(vec![4, 5, 6], 2, 3, client).expect("static shard bindings");
+        Self(CounterProxy { peers, monitor, binding: Binding::Shard(pool), route: None })
+    }
+
+    pub fn send(&mut self, actor: u64, sequence: u64, message: u64, budget: Duration)
+        -> Result<(u64, u64), Failure>
+    {
+        if !(4..=6).contains(&actor) { return Err(Failure::Invalid); }
+        self.0.dispatch(actor, sequence, message, budget)
     }
 }
