@@ -168,3 +168,27 @@ failure. The inner results follow caller order with independent voter and term
 receipts. A lost response may cause replay of the same triple. Preserve the
 single-sender sequence per actor until an uncertain outcome is resolved.
 The retry budget does not interrupt a blocking connect or read.
+
+### One-way live moves in paired mode
+
+Upgrade all voters and paired clients together before using moves. Older
+versions cannot interpret the new records or ATTOSHR4 checkpoints. Back up
+both groups together. Never roll one group back independently.
+
+An operator authenticated as role 8 on the current group 0 leader sends
+a zero u64, the eight ASCII bytes ATTOMOV1, the expected term and the even
+key (8 through 262). Integers are big endian u64. The one-byte response
+1 means proposed or already frozen. Confirm completion by a successful
+PairedProxy delivery and replica convergence. A timed-out proposal may commit.
+
+Group 0 commits a permanent freeze before exporting an immutable single-key
+image from its applied state. Each process hosts both voters. The local group
+1 leader proposes the image only after local source replay. Group 1 accepts
+writes after its own commit. Lost quorums can pause the move indefinitely.
+The frozen copy survives checkpoints for recovery and is excluded from live
+counts. The status prefix gains two big endian 64-bit movement words, indexed
+by (key - 8) / 2 from the low bit of the first word. The paired Proxy uses
+these hints on stale receipts and keeps the same sequence and deadline.
+Fresh proxies require source reachability to discover a move. Reverse moves,
+automatic rebalancing and disjoint voter sets are unsupported. The system
+assumes crash faults and trusted, consistently paired stores.

@@ -76,6 +76,19 @@ impl Group {
         Some(result)
     }
 
+    fn freeze(&self, leader: u64, term: u64, actor: u64) -> bool {
+        let m = self.identity(8);
+        let mut io = connect(self.peers[leader as usize-1], format!("voter-{leader}.test"), m.ca, m.leaf, m.key).unwrap();
+        io.write_all(&0u64.to_be_bytes()).unwrap();
+        io.write_all(b"ATTOMOV1").unwrap();
+        io.write_all(&term.to_be_bytes()).unwrap();
+        io.write_all(&actor.to_be_bytes()).unwrap();
+        io.flush().unwrap();
+        let mut ack = [0];
+        io.read_exact(&mut ack).unwrap();
+        ack == [1]
+    }
+
     fn transfer(&self, leader: u64, term: u64, target: u64) -> bool {
         let m = self.identity(8);
         let mut io = connect(self.peers[leader as usize-1], format!("voter-{leader}.test"), m.ca, m.leaf, m.key).unwrap();
@@ -175,7 +188,7 @@ fn paired_groups_move_and_recover_independently() {
     };
     check_keys(1, 0);
     drop(nodes);
-    let _cold: Vec<_> = (0..5).map(launch).collect();
+    let mut cold: Vec<_> = (0..5).map(launch).collect();
     proxy.send(6, 72, 1, budget).unwrap();
     proxy.send(7, 3, 8, budget).unwrap();
     proxy.send(6, 73, 2, budget).unwrap();
@@ -195,4 +208,47 @@ fn paired_groups_move_and_recover_independently() {
     check_keys(2, 3);
     println!("virtual keys 256 restored across two groups, replayed and advanced");
     println!("paired groups recovered sum 87 and fold 120 after controlled transfer, owner death and full restart");
+
+    let leader = |g: &Group| wait("serving leader", || (0..5).find_map(|i| {
+        let s = g.status(i)?;
+        (s[0] == 1).then_some((i as u64 + 1, s[1]))
+    }));
+    let (owner, term) = leader(&a);
+    let (other, other_term) = leader(&b);
+    assert!(!a.freeze(owner, term - 1, 8));
+    assert!(!b.freeze(other, other_term, 8));
+    assert!(!a.freeze(owner, term, 9));
+    let mut dest = Pipeline::open(b.peers[other as usize-1], b.identity(7), other, other_term).unwrap();
+    assert_eq!(dest.send(&[(8,3,7)], u64::MAX).unwrap(), vec![Receipt::Stale]);
+    let down: Vec<_> = (0..5).filter(|&i| i+1 != owner as usize && i+1 != other as usize).take(2).collect();
+    for &i in &down { cold[i] = None; }
+    assert!(a.freeze(owner, term, 8));
+    wait("source barrier on quorum", || {
+        (0..5).filter(|i| !down.contains(i)).all(|i| a.status(i).is_some_and(|s| s[8] == 127)).then_some(())
+    });
+    let mut old_session = Pipeline::open(a.peers[owner as usize-1], a.identity(7), owner, term).unwrap();
+    assert_eq!(old_session.send(&[(8,3,99)], u64::MAX).unwrap(), vec![Receipt::Stale]);
+    cold[owner as usize-1] = None;
+    assert!(proxy.send(8, 3, 7, Duration::from_secs(1)).is_err());
+    // Restore all voters. The original proxy still has the old placement.
+    for i in 0..5 { if cold[i].is_none() { cold[i] = launch(i); } }
+    let receipts = proxy.send_batch(&[(8,3,7), (9,2,3), (10,2,3)], budget).unwrap();
+    assert_eq!(receipts.len(), 3);
+    assert!(receipts.iter().all(Result::is_ok));
+    let verify = |expected: u64| {
+        let left: u64 = (10..=262).step_by(2).map(|n| 2*n + 3).sum();
+        let right: u64 = (9..=263).step_by(2).map(|n| 2*n + 3).sum();
+        wait("handoff converged on every replica", || {
+            (0..5).all(|i| a.status(i).is_some_and(|s| s[8] == 127 && s[9] == left)
+                && b.status(i).is_some_and(|s| s[8] == 129 && s[9] == right + expected)).then_some(())
+        });
+    };
+    verify(45);
+    drop(cold);
+    let _restored: Vec<_> = (0..5).map(launch).collect();
+    let mut fresh = PairedProxy::new([a.proxy(), b.proxy()]);
+    fresh.send(8, 3, 7, budget).unwrap();
+    fresh.send(8, 4, 2, budget).unwrap();
+    verify(92);
+    println!("live move 8: fenced source, minority denied, recovered 19 -> 45 -> 92");
 }

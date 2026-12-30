@@ -7,6 +7,8 @@ const KEEP: usize = 1024;
 const MAGIC: &[u8] = b"ATTOCTR1";
 
 pub struct Counter {
+    pub side: Option<u16>,
+    pub moved: [u64; 2],
     pub actors: atto_node::Host,
     pub keyed: super::actors::Keyed,
     pub owner: TermOwner,
@@ -81,6 +83,11 @@ impl Counter {
         let fixed = self.actors.image();
         out.extend((fixed.len() as u32).to_be_bytes());
         out.extend(fixed);
+        if let Some(side) = self.side {
+            out[..8].copy_from_slice(b"ATTOSHR4");
+            out.push(side as u8);
+            for bits in self.moved { out.extend(bits.to_be_bytes()); }
+        }
         out.extend(self.keyed.image());
         out.extend(crc32fast::hash(&out).to_be_bytes());
         out
@@ -111,7 +118,8 @@ impl Counter {
 
     pub fn decode(index: u64, bytes: &[u8]) -> Option<Self> {
         let legacy = bytes.starts_with(b"ATTOSHR1");
-        let virtuals = bytes.starts_with(b"ATTOSHR3");
+        let mobile = bytes.starts_with(b"ATTOSHR4");
+        let virtuals = mobile || bytes.starts_with(b"ATTOSHR3");
         if !legacy && !virtuals && !bytes.starts_with(b"ATTOSHR2") {
             return Self::decode_counter(index, bytes);
         }
@@ -127,10 +135,23 @@ impl Counter {
             let rest = &actors[4..];
             if len > rest.len() { return None; }
             let (fixed, cold) = rest.split_at(len);
+            let cold = if mobile {
+                if cold.len() < 17 || cold[0] > 1 { return None; }
+                restored.side = Some(cold[0] as u16);
+                restored.moved = [word(&cold[1..]), word(&cold[9..])];
+                &cold[17..]
+            } else { cold };
             if !restored.keyed.restore(cold)
                 || restored.keyed.ids().any(|id| !super::actors::is_keyed(id)) {
                 return None;
             }
+            if mobile && (restored.moved == [0;2] ||
+                (8..=262).step_by(2).any(|id| restored.migrated(id) && restored.keyed.state(id).is_none()) ||
+                restored.keyed.ids().any(|id| match restored.side {
+                    Some(0) => id % 2 != 0,
+                    Some(1) => id % 2 == 0 && !restored.migrated(id),
+                    _ => true,
+                })) { return None; }
             fixed
         } else { actors };
         if legacy {
@@ -180,7 +201,7 @@ impl Counter {
         if sum > total || (retired == 0 && sum != total) || (retired != 0 && seen.len() != KEEP) {
             return None;
         }
-        Some(Self { actors: super::actors::bind(), keyed: Default::default(), owner, applied: index, total, retired, seen, bounded: true })
+        Some(Self { side: None, moved: [0;2], actors: super::actors::bind(), keyed: Default::default(), owner, applied: index, total, retired, seen, bounded: true })
     }
 }
 
@@ -228,7 +249,7 @@ use atto_registry::term_owner::TermOwner;
 impl Default for Counter {
     fn default() -> Self {
         Self {
-            actors: super::actors::bind(), keyed: Default::default(), owner: TermOwner::new(3),
+            side: None, moved: [0;2], actors: super::actors::bind(), keyed: Default::default(), owner: TermOwner::new(3),
             applied: 0, total: 0, retired: 0, seen: BTreeMap::new(), bounded: false,
         }
     }
@@ -270,10 +291,28 @@ impl Counter {
                 self.owner.install(node, term);
                 Ok(Effect::Conflict) // administrative entries never acknowledge increments
             }
+            5 | 6 if data.len() >= 25 && decision::authorized(self.owner.assignment(), node, epoch, term) => {
+                let id = word(&data[17..]);
+                let side = (data[0] - 5) as u16;
+                if !movable(id) || self.migrated(id) || self.side.is_some_and(|g| g != side) {
+                    return Ok(Effect::Conflict);
+                }
+                if side == 0 {
+                    if data.len() != 25 || self.keyed.state(id).is_none() { return Ok(Effect::Conflict); }
+                } else if !self.keyed.install_one(id, &data[25..]) {
+                    return Ok(Effect::Conflict);
+                }
+                let bit = (id as usize - 8) / 2;
+                self.moved[bit / 64] |= 1 << (bit % 64);
+                self.side = Some(side);
+                self.bounded = true;
+                Ok(Effect::New)
+            }
             4 if data.len() == 42 && data[17] == 3
                 && decision::authorized(self.owner.assignment(), node, epoch, term) => {
                 use atto_node::Outcome;
                 let id = word(&data[34..]);
+                if self.side == Some(0) && self.migrated(id) { return Ok(Effect::Conflict); }
                 let schema = super::actors::schema(id).ok_or("unknown durable binding")?;
                 let seq = word(&data[18..]);
                 let message = word(&data[26..]);
@@ -364,4 +403,62 @@ fn virtual_keys_restore_independent_sequences_and_expire_hot_state() {
     }
     assert_eq!(r.committed(8, &command(8,3,1)), Ok(Effect::Conflict));
     assert_eq!(r.keyed.state(8).unwrap(), 19u64.to_be_bytes());
+}
+
+pub fn movable(id: u64) -> bool {
+    super::actors::is_keyed(id) && id % 2 == 0
+}
+
+pub fn barrier(node: u64, term: u64, id: u64, image: Option<&[u8]>) -> Vec<u8> {
+    let mut out = assignment(node, term);
+    out[0] = if image.is_some() { 6 } else { 5 };
+    out.extend(id.to_be_bytes());
+    if let Some(bytes) = image { out.extend(bytes); }
+    out
+}
+
+impl Counter {
+    pub fn migrated(&self, id: u64) -> bool {
+        if !movable(id) { return false; }
+        let bit = (id as usize - 8) / 2;
+        self.moved[bit / 64] & (1 << (bit % 64)) != 0
+    }
+
+    pub fn serves(&self, group: Option<u16>, id: u64) -> bool {
+        let Some(g) = group else { return true };
+        if self.migrated(id) { return g == 1; }
+        atto_registry::layout::Layout::paired().group(id) == Some(g)
+    }
+}
+
+#[test]
+fn handoff_survives_both_checkpoints_and_rejects_delayed_commands() {
+    let mut src = Counter::default();
+    let mut dst = Counter::default();
+    for c in [&mut src, &mut dst] {
+        c.committed(7, &assignment(1, 7)).unwrap();
+        c.applied = 65;
+    }
+    let send = |seq, n: u64| {
+        let mut d = fenced(1, 7, seq, &n.to_be_bytes());
+        d[0] = 4;
+        d[17] = 3;
+        d.extend(262u64.to_be_bytes());
+        d
+    };
+    assert_eq!(src.committed(7, &send(1, 10)), Ok(Effect::New));
+    assert_eq!(src.committed(7, &barrier(1, 6, 262, None)), Ok(Effect::Conflict));
+    assert_eq!(src.committed(7, &barrier(1, 7, 262, None)), Ok(Effect::New));
+    let mut src = Counter::decode(65, &src.image()).unwrap();
+    assert!(!src.serves(Some(0), 262) && !dst.serves(Some(1), 262));
+    assert_eq!(src.committed(7, &send(2, 99)), Ok(Effect::Conflict));
+    let image = src.keyed.export_one(262).unwrap();
+    let install = barrier(1, 7, 262, Some(&image));
+    assert_eq!(dst.committed(7, &install), Ok(Effect::New));
+    let mut dst = Counter::decode(65, &dst.image()).unwrap();
+    assert!(dst.serves(Some(1), 262));
+    assert_eq!(dst.committed(7, &send(1, 10)), Ok(Effect::Duplicate));
+    assert_eq!(dst.committed(7, &send(2, 3)), Ok(Effect::New));
+    assert_eq!(dst.committed(7, &install), Ok(Effect::Conflict));
+    assert_eq!(dst.keyed.state(262).unwrap(), 23u64.to_be_bytes());
 }
