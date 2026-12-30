@@ -1,0 +1,120 @@
+use super::{Event, Frame, Kind, Permit};
+use atto_messaging::{credits::Credits, Error};
+use atto_wire::v2::{Offer, Request};
+use std::{
+    io::{self, Read, Write},
+    sync::{mpsc::{self, SyncSender}, Arc},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_or(u64::MAX, |d| d.as_millis() as u64)
+}
+
+fn reply(io: &mut impl Write, frame: &Frame, kind: Kind) -> io::Result<()> {
+    let mut response = frame.clone();
+    response.kind = kind;
+    response.payload.clear();
+    response.write(io)
+}
+
+fn submit(
+    io: &mut impl Write,
+    tx: &SyncSender<Event>,
+    f: Frame,
+    permit: Permit,
+    deadline: u64,
+) -> io::Result<()> {
+    let (reply_tx, rx) = mpsc::sync_channel(1);
+    let kind = match tx.try_send(Event::Request(f.clone(), reply_tx, permit, deadline)) {
+        Ok(()) => rx.recv_timeout(Duration::from_secs(4)).map_err(|_| invalid())?,
+        Err(mpsc::TrySendError::Full(_)) => Kind::Full,
+        Err(_) => return Err(invalid()),
+    };
+    reply(io, &f, kind)
+}
+
+pub fn serve(
+    id: u64,
+    mut io: impl Read + Write,
+    tx: SyncSender<Event>,
+    credits: Arc<Credits>,
+) -> io::Result<()> {
+    // Legacy bounded lengths always begin with zero. Never downgrade a failed offer.
+    let mut tag = [0];
+    io.read_exact(&mut tag)?;
+    let v2 = match tag[0] {
+        b'A' => {
+            let offered = Offer::read(tag.as_slice().chain(&mut io))?;
+            let local = Offer { min: 2, max: 2, schema: 1 };
+            local.negotiate(offered)?;
+            local.write(&mut io)?;
+            true
+        }
+        0 => false,
+        _ => return Err(invalid()),
+    };
+    let mut first = true;
+    loop {
+        let (mut f, deadline) = if v2 {
+            let request = Request::read(1, &mut io)?;
+            if request.cancel {
+                return Err(invalid());
+            }
+            (request.frame, request.deadline_ms)
+        } else if first {
+            first = false;
+            (Frame::read(tag.as_slice().chain(&mut io))?, u64::MAX)
+        } else {
+            (Frame::read(&mut io)?, u64::MAX)
+        };
+        let reserve = v2 && f.payload.is_empty();
+        if f.kind != Kind::Send || f.schema != 1 || f.sender != 2 || f.actor != 3
+            || (!reserve && f.payload.len() != 8)
+        {
+            return Err(invalid());
+        }
+        if f.incarnation != id {
+            reply(&mut io, &f, Kind::Stale)?;
+            continue;
+        }
+        let wait = v2.then(|| {
+            Instant::now() + Duration::from_millis(deadline.saturating_sub(now()).min(3000))
+        });
+        let permit = match credits.acquire(f.epoch, 8, wait) {
+            Ok(p) => p,
+            Err(Error::Stale) => {
+                reply(&mut io, &f, Kind::Stale)?;
+                continue;
+            }
+            Err(_) => {
+                reply(&mut io, &f, Kind::Full)?;
+                continue;
+            }
+        };
+        if reserve {
+            reply(&mut io, &f, Kind::Admitted)?;
+            let next = Request::read(1, &mut io)?;
+            let mut identity = next.frame.clone();
+            identity.payload.clear();
+            if identity != f || next.deadline_ms != deadline {
+                return Err(invalid());
+            }
+            if next.cancel {
+                drop(permit);
+                // No proposal. EOF ends this cancelled session.
+                return Ok(());
+            }
+            if next.frame.payload.len() != 8 {
+                return Err(invalid());
+            }
+            f = next.frame;
+        }
+        submit(&mut io, &tx, f, permit, deadline)?;
+    }
+}
