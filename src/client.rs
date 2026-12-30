@@ -171,22 +171,45 @@ impl ActorProxy {
 /// Each group has its own session, retry state and term high-water mark.
 pub struct PairedProxy {
     routes: [ActorProxy; 2],
+    moved: [u64; 2],
 }
 
 impl PairedProxy {
-    pub fn new(routes: [ActorProxy; 2]) -> Self { Self { routes } }
+    pub fn new(routes: [ActorProxy; 2]) -> Self { Self { routes, moved: [0;2] } }
 
     pub fn send(&mut self, actor: u64, seq: u64, value: u64, budget: Duration)
         -> Result<(u64, u64), Failure>
     {
+        if mobile(actor) {
+            return self.send_batch(&[(actor, seq, value)], budget)?.pop().ok_or(Failure::Uncertain)?;
+        }
         let group = atto_registry::layout::Layout::paired().group(actor).ok_or(Failure::Invalid)?;
         self.routes[group as usize].send(actor, seq, value, budget)
     }
 }
 
+fn mobile(id: u64) -> bool { (8..=262).contains(&id) && id % 2 == 0 }
+
+fn moved(map: [u64; 2], id: u64) -> bool {
+    if !mobile(id) { return false; }
+    let bit = (id as usize - 8) / 2;
+    map[bit / 64] & (1 << (bit % 64)) != 0
+}
+
 impl ActorProxy {
+    // Hints only. The receiving Raft group checks admission and commit.
+    fn movements(&self, owner: u64) -> Option<[u64; 2]> {
+        let m = &self.0.monitor;
+        let mut io = connect(self.0.peers[owner as usize - 1], format!("voter-{owner}.test"),
+            m.ca.clone(), m.leaf.clone(), m.key.clone()).ok()?;
+        let mut status = [0u8; 96];
+        io.read_exact(&mut status).ok()?;
+        Some([u64::from_be_bytes(status[80..88].try_into().ok()?),
+            u64::from_be_bytes(status[88..].try_into().ok()?)])
+    }
+
     fn flight(&mut self, mut work: Vec<(usize, Delivery)>, start: Instant,
-              budget: Duration, deadline: u64) -> Vec<(usize, Acknowledgement)> {
+              budget: Duration, deadline: u64, mut redirects: Option<&mut Vec<(usize, Delivery, bool)>>) -> Vec<(usize, Acknowledgement)> {
         let mut done = Vec::new();
         let mut uncertain = [false; 16];
         // A pipeline failure does not invalidate the sequential pool.
@@ -207,6 +230,9 @@ impl ActorProxy {
                     .and_then(|s| s.1.send(&deliveries, deadline));
                 match reply {
                     Ok(results) => {
+                        let map = if redirects.is_some() && results.contains(&Receipt::Stale) {
+                            self.movements(route.0).unwrap_or_default()
+                        } else { [0; 2] };
                         let mut retry = Vec::new();
                         for ((index, item), result) in work.into_iter().zip(results) {
                             match result {
@@ -215,7 +241,9 @@ impl ActorProxy {
                                 _ => {
                                     ready = false;
                                     self.2 = None;
-                                    retry.push((index, item));
+                                    if moved(map, item.0) {
+                                        redirects.as_mut().unwrap().push((index, item, uncertain[index]));
+                                    } else { retry.push((index, item)); }
                                 }
                             }
                         }
@@ -262,24 +290,42 @@ impl PairedProxy {
                 return Err(Failure::Invalid);
             }
             let group = atto_registry::layout::Layout::paired().group(id).ok_or(Failure::Invalid)?;
+            let group = if moved(self.moved, id) { 1 } else { group };
             groups[group as usize].push((i, (id, seq, value)));
         }
         let [a, b] = &mut self.routes;
         let [left, right] = groups;
         let mut replies = Vec::new();
+        let mut redirects = Vec::new();
         if left.is_empty() {
-            replies.extend(b.flight(right, start, budget, deadline));
+            replies.extend(b.flight(right, start, budget, deadline, None));
         } else if right.is_empty() {
-            replies.extend(a.flight(left, start, budget, deadline));
+            replies.extend(a.flight(left, start, budget, deadline, Some(&mut redirects)));
         } else {
             thread::scope(|scope| {
                 let worker = thread::Builder::new()
-                    .spawn_scoped(scope, || a.flight(left, start, budget, deadline))
+                    .spawn_scoped(scope, || a.flight(left, start, budget, deadline, Some(&mut redirects)))
                     .map_err(|_| Failure::Unavailable)?;
-                replies.extend(b.flight(right, start, budget, deadline));
+                replies.extend(b.flight(right, start, budget, deadline, None));
                 replies.extend(worker.join().map_err(|_| Failure::Uncertain)?);
                 Ok::<(), Failure>(())
             })?;
+        }
+        if !redirects.is_empty() {
+            let mut retry = Vec::new();
+            let mut uncertain = [false; 16];
+            for (index, item, unknown) in redirects {
+                let bit = (item.0 as usize - 8) / 2;
+                self.moved[bit / 64] |= 1 << (bit % 64);
+                uncertain[index] = unknown;
+                retry.push((index, item));
+            }
+            for (index, result) in b.flight(retry, start, budget, deadline, None) {
+                let result = if result.is_err() && uncertain[index] {
+                    Err(Failure::Uncertain)
+                } else { result };
+                replies.push((index, result));
+            }
         }
         replies.sort_by_key(|p| p.0);
         Ok(replies.into_iter().map(|p| p.1).collect())

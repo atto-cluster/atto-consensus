@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 atto-discovery = { git = "https://github.com/atto-cluster/atto-discovery.git", rev = "916f2c783e5aca4b502cc3dab85a383f89a38ea9" }
-atto-node = { git = "https://github.com/atto-cluster/atto-node.git", rev = "64f1cc4f644366f41d2312a24126ec13c25cf474" }
+atto-node = { git = "https://github.com/atto-cluster/atto-node.git", rev = "cc1ac1e05d6762861addae35de18a4c1a5d7a9d9" }
 atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "c8e3dd6a34bff006477b0bb18a4c47fd93fdfe89" }
 crc32fast = "1.4"
 # Transport's existing v1 Proxy exposes this revision in its return type.

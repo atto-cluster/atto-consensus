@@ -31,10 +31,14 @@ const TICK: Duration = Duration::from_millis(100);
 const MAX_PACKET: usize = 131072;
 const STATUS: u64 = 6;
 const CLIENT: u64 = 7;
+// Both voters run in this process. Only the source replay loop may write
+// immutable committed images. Rebuild this cache after every crash.
+type Bridge = Arc<std::sync::Mutex<BTreeMap<u64, Vec<u8>>>>;
 enum Event {
+    Freeze(u64, u64, SyncSender<bool>),
     Transfer(u64, u64, SyncSender<bool>),
     Peer(u64, Box<Message>),
-    Inspect(SyncSender<[u64; 10]>),
+    Inspect(SyncSender<[u64; 12]>),
     Request(Frame, SyncSender<Kind>, Permit, u64),
 }
 fn handle(group: Option<u16>, id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
@@ -58,7 +62,12 @@ fn handle(group: Option<u16>, id: u64, grants: Arc<Grants>, credits: Arc<Credits
             let term = u64::from_be_bytes(body[..8].try_into().unwrap());
             let target = u64::from_be_bytes(body[8..].try_into().unwrap());
             let (reply, rx) = mpsc::sync_channel(1);
-            tx.try_send(Event::Transfer(term, target, reply)).map_err(|_| invalid())?;
+            let action = if term == 0 && target.to_be_bytes() == *b"ATTOMOV1" {
+                io.read_exact(&mut body)?;
+                Event::Freeze(u64::from_be_bytes(body[..8].try_into().unwrap()),
+                    u64::from_be_bytes(body[8..].try_into().unwrap()), reply)
+            } else { Event::Transfer(term, target, reply) };
+            tx.try_send(action).map_err(|_| invalid())?;
             let accepted = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| invalid())?;
             io.write_all(&[u8::from(accepted)])?;
             io.flush()
@@ -193,7 +202,7 @@ fn main() -> Result<()> {
         .ok_or("expected voter ID")?
         .parse()?;
     match std::env::args().nth(2).as_deref() {
-        None => run(id, None, ".".as_ref()),
+        None => run(id, None, ".".as_ref(), Bridge::default()),
         Some("--paired") if std::env::args().len() == 3 => {
             if std::path::Path::new("raft.db").exists() {
                 return Err("do not split an existing single-group store".into());
@@ -203,19 +212,21 @@ fn main() -> Result<()> {
                     return Err("paired groups require distinct credentials".into());
                 }
             }
+            let bridge = Bridge::default();
+            let source = bridge.clone();
             thread::spawn(move || {
-                if let Err(e) = run(id, Some(0), "group-0".as_ref()) {
+                if let Err(e) = run(id, Some(0), "group-0".as_ref(), source) {
                     eprintln!("group 0 stopped: {e}");
                 }
                 std::process::exit(1);
             });
-            run(id, Some(1), "group-1".as_ref())
+            run(id, Some(1), "group-1".as_ref(), bridge)
         }
         _ => Err("expected voter ID and optional --paired".into()),
     }
 }
 
-fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
+fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge) -> Result<()> {
     let peers = atto_discovery::seeds::voters(&fs::read_to_string(dir.join("peers"))?)?;
     if !(1..=5).contains(&id) || peers.len() != 5 {
         return Err("expected five peers".into());
@@ -281,6 +292,9 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
             }));
         }
     });
+    let mut exported = [0u64; 2];
+    let mut install_at = 0;
+    let mut install_term = 0;
     let mut announced = 0;
     let mut next = Instant::now() + TICK;
     loop {
@@ -311,6 +325,27 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
         }
         actor.replay(&mut v, &mut pending)?;
         let authorized = !v.draining() && actor.owner.permits(v.leader(), id, v.term());
+        if actor.side.is_some() && actor.side != group { return Err("wrong migration side".into()); }
+        if group == Some(0) && exported != actor.moved {
+            let mut cache = bridge.lock().map_err(|_| "source bridge poisoned")?;
+            for key in (8..=262).step_by(2).filter(|&k| actor.migrated(k)) {
+                if !cache.contains_key(&key) {
+                    let image = actor.keyed.export_one(key).ok_or("missing frozen key")?;
+                    cache.insert(key, image);
+                }
+            }
+            exported = actor.moved;
+        }
+        if group == Some(1) && authorized && (install_term != v.term() || actor.applied >= install_at) {
+            let image = bridge.lock().map_err(|_| "target bridge poisoned")?.iter()
+                .find(|(k, _)| !actor.migrated(**k)).map(|(&k, bytes)| (k, bytes.clone()));
+            if let Some((key, bytes)) = image {
+                let term = v.term();
+                v.propose(counter::barrier(id, term, key, Some(&bytes)))?;
+                install_at = v.last_index();
+                install_term = term;
+            }
+        }
         credits.publish(authorized.then_some(v.term()));
         if v.leader() && !v.draining() && !authorized && announced != v.term() {
             let term = v.term();
@@ -322,6 +357,21 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
             }
         }
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Event::Freeze(term, key, reply)) => {
+                // The administrative acknowledgement means proposed only.
+                // Never let it authorize an install or a client write.
+                let mut accepted = false;
+                if group == Some(0) && authorized && term == v.term() &&
+                    counter::movable(key) && actor.keyed.state(key).is_some() {
+                    accepted = actor.migrated(key);
+                    if !accepted {
+                        let before = v.last_index();
+                        v.propose(counter::barrier(id, term, key, None))?;
+                        accepted = v.last_index() > before;
+                    }
+                }
+                let _ = reply.try_send(accepted);
+            }
             Ok(Event::Transfer(term, target, reply)) => {
                 let started = group.is_some() && authorized && pending.is_empty()
                     && v.transfer(term, target);
@@ -335,15 +385,22 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path) -> Result<()> {
                 let _ = v.step(peer, *msg);
             }
             Ok(Event::Inspect(reply)) => {
-                let [keys, checksum] = actors::aggregate(&actor.keyed);
+                let [mut keys, mut checksum] = actors::aggregate(&actor.keyed);
+                if group == Some(0) {
+                    for key in actor.keyed.ids().filter(|&k| actor.migrated(k)) {
+                        keys -= 1;
+                        checksum = checksum.wrapping_sub(u64::from_be_bytes(
+                            actor.keyed.state(key).unwrap().try_into().unwrap()));
+                    }
+                }
                 let [register, peak, sum, fold] = actors::values(&actor.actors);
                 let _ = reply.try_send([
                     u64::from(authorized), v.term(), actor.applied, actor.total,
-                    register, peak, sum, fold, keys, checksum,
+                    register, peak, sum, fold, keys, checksum, actor.moved[0], actor.moved[1],
                 ]);
             }
             Ok(Event::Request(f, reply, permit, deadline)) => {
-                if !authorized || f.epoch != v.term() || f.incarnation != id {
+                if !actor.serves(group, f.actor) || !authorized || f.epoch != v.term() || f.incarnation != id {
                     let _ = reply.try_send(Kind::Stale);
                     continue;
                 }

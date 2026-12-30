@@ -93,7 +93,7 @@ pub fn serve(
         {
             return Err(invalid());
         }
-        if group.is_some() && atto_registry::layout::Layout::paired().group(f.actor) != group {
+        if !super::counter::movable(f.actor) && group.is_some() && atto_registry::layout::Layout::paired().group(f.actor) != group {
             reply(&mut io, &f, Kind::Stale)?;
             continue;
         }
@@ -176,7 +176,7 @@ fn flights(
         let mut pending = Vec::new();
         for r in requests {
             let mut f = r.frame;
-            if f.incarnation != id || (group.is_some() &&
+            if f.incarnation != id || (!super::counter::movable(f.actor) && group.is_some() &&
                 atto_registry::layout::Layout::paired().group(f.actor) != group) {
                 reply(&mut io, &f, Kind::Stale)?;
                 continue;
