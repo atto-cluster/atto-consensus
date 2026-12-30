@@ -4,7 +4,7 @@ use atto_transport::{
     connect,
     proxy::{Failure, Identity, Proxy},
 };
-use atto_wire::Kind;
+use wire_legacy::Kind;
 use std::{
     io::Read,
     net::SocketAddr,
