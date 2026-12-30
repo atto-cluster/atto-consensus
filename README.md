@@ -246,3 +246,23 @@ When the source has no reachable leader but some keys have already moved,
 PairedProxy forwards confirmed moves first and resumes unresolved source
 work within the same deadline. Preserve sequence and payload when
 retrying an uncertain result. A batch is never atomic across actors.
+
+### Repeated moves on paired voters
+
+After upgrading all paired voters and clients together, use PairedProxy::send
+for Fold IDs 264 through 279. These new IDs start at generation 1 on the group
+selected by parity. Existing keys and split deployments retain their original
+protocol. Schema 5 uses a 16-byte payload containing the value and generation
+as big-endian u64 words. Each delivery resolves the active leader and opens
+a fresh session. Keep one outstanding sequence per actor and retry identical
+inputs after uncertain responses. Batch sends remain limited to older keys.
+
+Monitor words 12 through 43 (zero-based) are generation and value pairs in ID
+order. Inactive slots report zeros. Operator role 8 sends zero, ASCII ATTOMOV2,
+the current term, actor ID and generation (all numbers are big-endian u64).
+A one-byte 1 acknowledges proposal only. Wait for the opposite group to
+commit the next generation. During the gap both sides can refuse delivery.
+The frozen replica retains its image for recovery. ATTOROM1 checkpoints
+wrap the prior state with side-bound actor records and an outer checksum.
+Do not downgrade or independently restore stores after enabling these keys.
+Transfers are operator-triggered. No automatic balancing policy is enabled.

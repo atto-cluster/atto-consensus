@@ -191,6 +191,9 @@ impl PairedProxy {
     pub fn send(&mut self, actor: u64, seq: u64, value: u64, budget: Duration)
         -> Result<(u64, u64), Failure>
     {
+        if (264..280).contains(&actor) {
+            return self.send_roaming(actor, seq, value, budget).map(|r| (r.owner,r.term));
+        }
         if mobile(actor) {
             return self.send_batch(&[(actor, seq, value)], budget)?.pop().ok_or(Failure::Uncertain)?;
         }
@@ -385,5 +388,88 @@ impl PairedProxy {
         }
         replies.sort_by_key(|p| p.0);
         Ok(replies.into_iter().map(|p| p.1).collect())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MobileRoute {
+    pub side: u16,
+    pub owner: u64,
+    pub term: u64,
+    pub generation: u64,
+}
+
+impl PairedProxy {
+    pub fn mobile_route(&self, actor: u64) -> Option<MobileRoute> {
+        if !(264..280).contains(&actor) { return None; }
+        let mut best: Option<MobileRoute> = None;
+        for (side, proxy) in self.routes.iter().enumerate() {
+            for (slot, addr) in proxy.0.peers.iter().enumerate() {
+                let owner = slot as u64 + 1;
+                let m = &proxy.0.monitor;
+                let Ok(mut io) = connect(*addr,format!("voter-{owner}.test"),
+                    m.ca.clone(),m.leaf.clone(),m.key.clone()) else { continue };
+                let mut data = [0u8;352];
+                if io.read_exact(&mut data).is_err() { continue; }
+                let word = |i: usize| u64::from_be_bytes(data[8*i..8*i+8].try_into().unwrap());
+                if word(0) != 1 { continue; }
+                let term = word(1);
+                let generation = word(12 + (actor as usize-264)*2);
+                if generation > 0 && best.is_none_or(|r| (generation,term) > (r.generation,r.term)) {
+                    best = Some(MobileRoute {side:side as u16,owner,term,generation});
+                }
+            }
+        }
+        best
+    }
+
+    pub fn send_at_generation(&self, r: MobileRoute, actor: u64, sequence: u64,
+                              value: u64, deadline_ms: u64) -> Result<Receipt, Failure> {
+        use atto_wire::{v2::{Offer,Request},Frame};
+        if !(264..280).contains(&actor) || !(1..=5).contains(&r.owner) || r.side > 1 ||
+            [sequence,r.term,r.generation,deadline_ms].contains(&0) { return Err(Failure::Invalid); }
+        let group = &self.routes[r.side as usize];
+        let m = &group.1;
+        let mut io = connect(group.0.peers[r.owner as usize-1],format!("voter-{}.test",r.owner),
+            m.ca.clone(),m.leaf.clone(),m.key.clone()).map_err(|_| Failure::Unavailable)?;
+        let hello = Offer { min:2, max:2, schema:5 };
+        hello.write(&mut io).map_err(|_| Failure::Unavailable)?;
+        if Offer::read(&mut io).ok() != Some(hello) { return Err(Failure::Unavailable); }
+        let mut payload = value.to_be_bytes().to_vec();
+        payload.extend(r.generation.to_be_bytes());
+        let frame = Frame { kind:Receipt::Send,schema:5,actor,sender:2,correlation:sequence,
+            incarnation:r.owner,epoch:r.term,payload };
+        Request { cancel:false,deadline_ms,frame:frame.clone() }.write(5,&mut io)
+            .map_err(|_| Failure::Uncertain)?;
+        let result = Frame::read(&mut io).map_err(|_| Failure::Uncertain)?;
+        let mut expected = frame;
+        expected.payload.clear();
+        expected.kind = result.kind;
+        if result != expected || !matches!(result.kind,Receipt::Processed|Receipt::Stale|Receipt::Full) {
+            return Err(Failure::Uncertain);
+        }
+        Ok(result.kind)
+    }
+
+    pub fn send_roaming(&self, actor: u64, seq: u64, value: u64, budget: Duration)
+        -> Result<MobileRoute,Failure> {
+        if !(264..280).contains(&actor) || seq == 0 { return Err(Failure::Invalid); }
+        let start = Instant::now();
+        let end = SystemTime::now().checked_add(budget).ok_or(Failure::Invalid)?;
+        let deadline = u64::try_from(end.duration_since(UNIX_EPOCH)
+            .map_err(|_| Failure::Invalid)?.as_millis()).map_err(|_| Failure::Invalid)?;
+        let mut failure = Failure::Unavailable;
+        while start.elapsed() < budget {
+            if let Some(route) = self.mobile_route(actor) {
+                if start.elapsed() >= budget { break; }
+                match self.send_at_generation(route, actor, seq, value, deadline) {
+                    Ok(Receipt::Processed) => return Ok(route),
+                    Err(Failure::Uncertain) => failure = Failure::Uncertain,
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err(failure)
     }
 }

@@ -35,11 +35,13 @@ const STATUS: u64 = 6;
 const CLIENT: u64 = 7;
 // Rebuild immutable committed images from source replay or a pinned source reader.
 type Bridge = Arc<std::sync::Mutex<BTreeMap<u64, Vec<u8>>>>;
+type Exchange = Arc<std::sync::Mutex<BTreeMap<(u16,u64),(u64,Vec<u8>)>>>;
 enum Event {
+    Move(u64,u64,u64,SyncSender<bool>),
     Freeze(u64, u64, SyncSender<bool>),
     Transfer(u64, u64, SyncSender<bool>),
     Peer(u64, Box<Message>),
-    Inspect(SyncSender<[u64; 12]>),
+    Inspect(SyncSender<[u64; 44]>),
     Request(Frame, SyncSender<Kind>, Permit, u64),
 }
 fn handle(group: Option<u16>, id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
@@ -48,12 +50,9 @@ fn handle(group: Option<u16>, id: u64, grants: Arc<Grants>, credits: Arc<Credits
         STATUS => {
             let (reply, rx) = mpsc::sync_channel(1);
             tx.try_send(Event::Inspect(reply)).map_err(|_| invalid())?;
-            for n in rx
-                .recv_timeout(Duration::from_secs(2))
-                .map_err(|_| invalid())?
-            {
-                io.write_all(&n.to_be_bytes())?;
-            }
+            let words = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| invalid())?;
+            let bytes: Vec<_> = words.into_iter().flat_map(u64::to_be_bytes).collect();
+            io.write_all(&bytes)?;
             io.flush()
         }
         CLIENT => admission::serve(group, id, io, tx, credits, grants),
@@ -63,7 +62,11 @@ fn handle(group: Option<u16>, id: u64, grants: Arc<Grants>, credits: Arc<Credits
             let term = u64::from_be_bytes(body[..8].try_into().unwrap());
             let target = u64::from_be_bytes(body[8..].try_into().unwrap());
             let (reply, rx) = mpsc::sync_channel(1);
-            let action = if term == 0 && target.to_be_bytes() == *b"ATTOMOV1" {
+            let action = if term == 0 && target.to_be_bytes() == *b"ATTOMOV2" {
+                let mut words = [0u64;3];
+                for word in &mut words { let mut b = [0;8]; io.read_exact(&mut b)?; *word = u64::from_be_bytes(b); }
+                Event::Move(words[0],words[1],words[2],reply)
+            } else if term == 0 && target.to_be_bytes() == *b"ATTOMOV1" {
                 io.read_exact(&mut body)?;
                 Event::Freeze(u64::from_be_bytes(body[..8].try_into().unwrap()),
                     u64::from_be_bytes(body[8..].try_into().unwrap()), reply)
@@ -203,10 +206,10 @@ fn main() -> Result<()> {
         .ok_or("expected voter ID")?
         .parse()?;
     match std::env::args().nth(2).as_deref() {
-        None => run(id, None, ".".as_ref(), Bridge::default(), false),
+        None => run(id, None, ".".as_ref(), Bridge::default(), false, None),
         Some(mode @ ("--source" | "--destination")) if std::env::args().len() == 3 => {
             let group = u16::from(mode == "--destination");
-            run(id, Some(group), ".".as_ref(), Bridge::default(), true)
+            run(id, Some(group), ".".as_ref(), Bridge::default(), true, None)
         }
         Some("--paired") if std::env::args().len() == 3 => {
             if std::path::Path::new("raft.db").exists() {
@@ -219,19 +222,21 @@ fn main() -> Result<()> {
             }
             let bridge = Bridge::default();
             let source = bridge.clone();
+            let exchange = Exchange::default();
+            let left = exchange.clone();
             thread::spawn(move || {
-                if let Err(e) = run(id, Some(0), "group-0".as_ref(), source, false) {
+                if let Err(e) = run(id, Some(0), "group-0".as_ref(), source, false, Some(left)) {
                     eprintln!("group 0 stopped: {e}");
                 }
                 std::process::exit(1);
             });
-            run(id, Some(1), "group-1".as_ref(), bridge, false)
+            run(id, Some(1), "group-1".as_ref(), bridge, false, Some(exchange))
         }
         _ => Err("expected voter ID and optional --paired, --source or --destination".into()),
     }
 }
 
-fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split_mode: bool) -> Result<()> {
+fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split_mode: bool, exchange: Option<Exchange>) -> Result<()> {
     let peers = atto_discovery::seeds::voters(&fs::read_to_string(dir.join("peers"))?)?;
     if !(1..=5).contains(&id) || peers.len() != 5 {
         return Err("expected five peers".into());
@@ -314,6 +319,8 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
             }));
         }
     });
+    let mut outbound = [0u64;16];
+    let mut mobile_pending = (0,0);
     let mut exported = [0u64; 2];
     let mut install_at = 0;
     let mut install_term = 0;
@@ -348,6 +355,33 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
         actor.replay(&mut v, &mut pending)?;
         let authorized = !v.draining() && actor.owner.permits(v.leader(), id, v.term());
         if actor.side.is_some() && actor.side != group { return Err("wrong migration side".into()); }
+        if actor.realm.is_some() && (actor.realm != group || exchange.is_none()) {
+            return Err("wrong roaming store".into());
+        }
+        if let (Some(side), Some(bus)) = (group, &exchange) {
+            let mut cache = bus.lock().map_err(|_| "roaming exchange poisoned")?;
+            for (&key, slot) in &actor.roam {
+                let mark = &mut outbound[(key-264) as usize];
+                if !slot.active() && *mark < slot.generation() {
+                    if let Some(bytes) = slot.export() {
+                        cache.insert((side,key),(slot.generation(),bytes));
+                        *mark = slot.generation();
+                    }
+                }
+            }
+            if authorized && (mobile_pending.0 != v.term() || actor.applied >= mobile_pending.1) {
+                let record = cache.iter().find_map(|(&(from,key),(generation,bytes))| {
+                    let current = actor.roam.get(&key).map_or(1,|s| s.generation());
+                    (from != side && current.checked_add(1) == Some(*generation))
+                        .then(|| counter::roaming_command(id,v.term(),side,key,*generation,Some(bytes)))
+                });
+                drop(cache);
+                if let Some(data) = record {
+                    v.propose(data)?;
+                    mobile_pending = (v.term(), v.last_index());
+                }
+            }
+        }
         if group == Some(0) && exported != actor.moved {
             let mut cache = bridge.lock().map_err(|_| "source bridge poisoned")?;
             for key in (8..=262).step_by(2).filter(|&k| actor.migrated(k)) {
@@ -379,6 +413,16 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
             }
         }
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Event::Move(term,key,generation,reply)) => {
+                let mut ok = false;
+                if authorized && exchange.is_some() && v.term() == term &&
+                    actor.roam.get(&key).is_some_and(|s| s.active() && s.generation() == generation) {
+                    let before = v.last_index();
+                    v.propose(counter::roaming_command(id,term,group.unwrap(),key,generation,None))?;
+                    ok = v.last_index() > before;
+                }
+                let _ = reply.try_send(ok);
+            }
             Ok(Event::Freeze(term, key, reply)) => {
                 // The administrative acknowledgement means proposed only.
                 // Never let it authorize an install or a client write.
@@ -416,13 +460,31 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
                     }
                 }
                 let [register, peak, sum, fold] = actors::values(&actor.actors);
-                let _ = reply.try_send([
+                let mut status = [0u64;44];
+                status[..12].copy_from_slice(&[
                     u64::from(authorized), v.term(), actor.applied, actor.total,
                     register, peak, sum, fold, keys, checksum, actor.moved[0], actor.moved[1],
                 ]);
+                if exchange.is_some() {
+                    for key in 264..280 {
+                        let i = 12 + (key-264) as usize * 2;
+                        if let Some(slot) = actor.roam.get(&key) {
+                            if let Some(bytes) = slot.state() {
+                                status[i] = slot.generation();
+                                status[i+1] = u64::from_be_bytes(bytes.try_into()?);
+                            }
+                        } else if Some((key%2) as u16) == group { status[i] = 1; }
+                    }
+                }
+                let _ = reply.try_send(status);
             }
             Ok(Event::Request(f, reply, permit, deadline)) => {
-                if !actor.serves(group, f.actor) || !authorized || f.epoch != v.term() || f.incarnation != id {
+                let serves = if f.schema == 5 && exchange.is_some() {
+                    let generation = u64::from_be_bytes(f.payload[8..].try_into()?);
+                    actor.roam.get(&f.actor).map_or(generation == 1 && Some((f.actor%2) as u16) == group,
+                        |s| s.active() && s.generation() == generation)
+                } else { f.schema != 5 && actor.serves(group, f.actor) };
+                if !serves || !authorized || f.epoch != v.term() || f.incarnation != id {
                     let _ = reply.try_send(Kind::Stale);
                     continue;
                 }
@@ -431,7 +493,13 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
                     continue;
                 }
                 let mut data = counter::fenced(id, v.term(), f.correlation, &f.payload);
-                if f.schema == 3 {
+                if f.schema == 5 {
+                    data[0] = 7;
+                    data[17] = group.unwrap() as u8;
+                    data.truncate(34);
+                    data.extend(f.actor.to_be_bytes());
+                    data.extend(&f.payload[8..]);
+                } else if f.schema == 3 {
                     data[0] = 4;
                     data[17] = 3;
                     data.extend(f.actor.to_be_bytes());
