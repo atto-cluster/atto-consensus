@@ -102,3 +102,38 @@ fn abort_after_image_write_leaves_old_prefix_recoverable() {
     assert_eq!(v.checkpoint_index(), 0);
     assert_eq!(v.committed(0).unwrap(), original);
 }
+
+#[test]
+fn two_groups_move_one_owner_without_changing_the_other() {
+    let root = tempfile::tempdir().unwrap();
+    let open = |group| (1..=5).map(|id| {
+        Voter::open_scoped(id, &root.path().join(format!("{group}-{id}")), None, Some(group)).unwrap()
+    }).collect::<Vec<_>>();
+    let mut a = open(0);
+    let mut b = open(1);
+    a[0].campaign().unwrap();
+    b[1].campaign().unwrap();
+    pump(&mut a);
+    pump(&mut b);
+    let ta = a[0].term();
+    let tb = b[1].term();
+    assert!(!a[0].transfer(ta - 1, 3));
+    assert!(!a[0].transfer(ta, 1));
+    assert!(!a[0].transfer(ta, 6));
+    assert!(a[0].transfer(ta, 3));
+    assert!(a[0].draining());
+    b[1].propose(vec![9]).unwrap();
+    pump(&mut b);
+    pump(&mut a);
+    assert!(a[2].leader() && a[2].term() > ta);
+    assert!(b[1].leader() && b[1].term() == tb);
+    assert_eq!(b[3].committed(0).unwrap().last().unwrap().1, vec![9]);
+    drop(a);
+    let path = root.path().join("0-1");
+    assert!(Voter::open_scoped(1, &path, None, Some(1)).is_err());
+    assert!(Voter::open(1, &path).is_err());
+    assert!(Voter::open_scoped(1, &path, None, Some(0)).is_ok());
+    let legacy = root.path().join("single");
+    drop(Voter::open(1, &legacy).unwrap());
+    assert!(Voter::open_scoped(1, &legacy, None, Some(0)).is_err());
+}

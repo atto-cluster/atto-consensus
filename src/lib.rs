@@ -25,16 +25,36 @@ impl Voter {
         Self::open_with(id, path, None)
     }
     pub fn open_with(id: u64, path: &Path, validator: Option<Validator>) -> Result<Self> {
+        Self::open_scoped(id, path, validator, None)
+    }
+
+    /// A paired store is permanently tagged. Do not reinterpret an existing
+    /// single-group database as a shard, even if the voter number matches.
+    pub fn open_scoped(id: u64, path: &Path, validator: Option<Validator>, group: Option<u16>) -> Result<Self> {
+        if group.is_some_and(|g| g > 1) { return Err("unknown group".into()); }
         if !(1..=5).contains(&id) {
             return Err("invalid voter".into());
         }
         let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS routing(k INTEGER PRIMARY KEY CHECK(k=1),layout TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS local(id INTEGER PRIMARY KEY,hard BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS log(idx INTEGER PRIMARY KEY,body BLOB NOT NULL);",
         )?;
+        let required = match group {
+            None => "single".to_owned(),
+            Some(g) => format!("v1:4096:2:{g}"),
+        };
+        let layout: Option<String> = db.query_row("SELECT layout FROM routing WHERE k=1", [], |r| r.get(0)).optional()?;
+        if let Some(saved) = layout {
+            if saved != required { return Err("wrong durable shard".into()); }
+        } else {
+            let occupied: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local)", [], |r| r.get(0))?;
+            if occupied && group.is_some() { return Err("explicit migration required".into()); }
+            db.execute("INSERT INTO routing VALUES(1,?)", [required])?;
+        }
         db.execute(
             "INSERT INTO local SELECT ?,X'' WHERE NOT EXISTS(SELECT 1 FROM local)",
             [id],
@@ -111,6 +131,18 @@ impl Voter {
     pub fn leader(&self) -> bool {
         !self.failed && self.node.raft.state == StateRole::Leader
     }
+    /// Starts a transfer, never an ownership grant. The destination must
+    /// still win election and commit its own assignment.
+    pub fn transfer(&mut self, epoch: u64, target: u64) -> bool {
+        if !self.leader() || epoch != self.term() || target == self.node.raft.id
+            || !(1..=5).contains(&target) || self.node.raft.lead_transferee.is_some() {
+            return false;
+        }
+        self.node.transfer_leader(target);
+        true
+    }
+    pub fn draining(&self) -> bool { self.node.raft.lead_transferee.is_some() }
+
     pub fn campaign(&mut self) -> Result<()> {
         self.node.campaign()?;
         Ok(())
