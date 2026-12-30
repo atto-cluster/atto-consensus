@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.rust
-          ref: 0a44c269524eb2c6b2ddd3eff62da7ff56e3b9bb
+          ref: 8e5bdc90a7e2914650b89ef15c829192f34913e5
           path: rust
           persist-credentials: false
       - run: cargo build --locked --manifest-path rust/Cargo.toml --bin attoc-rust

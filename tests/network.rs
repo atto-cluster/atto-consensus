@@ -395,6 +395,19 @@ fn quorum_restart() {
     {
         let mut prior = 0u64;
         for (value, expected_fold) in [(delta, 10), (3, 23), (8, 54), (12, 120)] {
+            // Compile the identical Fold source with bound arguments. Compare
+            // independent native output and JIT output with the committed state.
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("fold");
+            let elf = atto_rust::compile_args(include_str!("../guests/fold.atto"),
+                &[prior as i64,value as i64]).unwrap();
+            std::fs::write(&binary,elf).unwrap();
+            std::fs::set_permissions(&binary,std::fs::Permissions::from_mode(0o700)).unwrap();
+            let native = Command::new(&binary).output().unwrap();
+            assert!(native.status.success());
+            let actual = u64::from_le_bytes(native.stdout.try_into().unwrap());
+            assert_eq!(actual,expected_fold);
             let r = Command::new("cranelift/target/debug/attoc-cranelift")
                 .args(["run", "guests/fold.atto", &prior.to_string(), &value.to_string()])
                 .output().unwrap();
@@ -403,7 +416,7 @@ fn quorum_restart() {
             assert_eq!(prior, expected_fold);
         }
         assert_eq!(prior, status(0).unwrap()[7]);
-        println!("durable_guest Cranelift independently reproduced replicated Atto state {prior}");
+        println!("canonical_fold Rust AOT and Cranelift independently reproduced replicated Atto state {prior}");
     }
     println!("actors recovered across both restarts and leadership changes: register=12 peak=12 sum=33 fold=120");
     println!("100000 increments, {batches} batches, recovered total {expected}, maximum SQLite bytes {max_bytes}");

@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 atto-discovery = { git = "https://github.com/atto-cluster/atto-discovery.git", rev = "916f2c783e5aca4b502cc3dab85a383f89a38ea9" }
-atto-node = { git = "https://github.com/atto-cluster/atto-node.git", rev = "9f59ec59724fa292ad30d8c727eca2508d1e565e" }
-atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "a6714a15bb347aa7e34dcb5ed56e943bb366a431" }
+atto-node = { git = "https://github.com/atto-cluster/atto-node.git", rev = "3759961b33cfb6eeb560bdfe2cca6db9fe5ef972" }
+atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "97e6c8f0e34c5777b2de2b34d053ca2af857ae5e" }
 crc32fast = "1.4"
 # Transport's existing v1 Proxy exposes this revision in its return type.
 wire-legacy = { package = "atto-wire", git = "https://github.com/atto-cluster/atto-wire.git", rev = "aab6ab0dd1571da40d1ad1b95183947416786fa3" }
@@ -20,6 +20,7 @@ protobuf = "2.28"
 slog = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 [dev-dependencies]
+atto-rust = { git = "https://github.com/atto-lang/atto-source.rust.git", rev = "8e5bdc90a7e2914650b89ef15c829192f34913e5" }
 tempfile = "3"
 time = "=0.3.44"
 

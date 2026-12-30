@@ -1,1 +1,1 @@
-pub fnc main(n: int, m: int): int { return n * 2 + m; }
+pub fnc main(int n, int m): int { return n * 2 + m; }
