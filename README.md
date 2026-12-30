@@ -139,7 +139,7 @@ ATTOSHR2 accepts ATTOSHR1 by restoring its exact three bindings first and initia
 
 Start a fresh cluster with `atto-quorum ID --paired`. Each of the five processes runs two separate Raft loops. Prepare group-0 and group-1 directories on every voter, each with a peers file, private key.der, ca.der and pinned public certificates 1.der through 8.der. Use different ports, CAs and keys per group. Each group owns a separate raft.db, term, log, checkpoint, connection set and credit pool. The original single-group invocation remains supported. This mode does not import an existing single-group database.
 
-Layout v1 maps 4096 logical buckets onto two replica groups. Actor IDs 4 and 6 route to group 0, IDs 3, 5 and 7 to group 1. Use PairedProxy with group-scoped credentials in group order for hosted actors. The legacy counter proxy connects to group 1. Reject wrong-group writes before reserving credits. Leadership changes move every bucket in the selected group. Bucket reassignment between groups is not supported.
+Layout v1 maps 4096 logical buckets onto two replica groups. Actor IDs 4 and 6 route to group 0, IDs 3, 5 and 7 to group 1. Use PairedProxy with group-scoped credentials in group order for hosted actors. The legacy counter proxy connects to group 1. Wrong-group writes cannot commit. Leadership changes affect the selected group. Eligible even keys may migrate once under the paired procedure below.
 
 Only the separately pinned operator certificate 8 can initiate a transfer. On a new TLS session to the current leader send the current term and target voter as two big-endian u64 words. Response byte 1 means transfer started, 0 means refused. Stop issuing new work to the old leader. Wait for a higher committed term before considering the handoff complete. If a transfer aborts, rediscovery can revalidate the exact original route. In-flight operations still require same-ID reconciliation.
 
@@ -192,3 +192,23 @@ these hints on stale receipts and keeps the same sequence and deadline.
 Fresh proxies require source reachability to discover a move. Reverse moves,
 automatic rebalancing and disjoint voter sets are unsupported. The system
 assumes crash faults and trusted, consistently paired stores.
+
+### Qualify a dedicated test deployment
+
+This command permanently moves key 8. Use an empty, disposable paired cluster
+with no other writers. It verifies all five voters in each group before
+writing, during the move and after replay. It refuses nonempty keyed state.
+If interrupted, inspect the committed state before provisioning a fresh run.
+
+    cargo run --release --bin atto-qualify -- --move-on-empty-cluster /private/qualification
+
+Provide group-0 and group-1 directories under the client directory. Each
+contains peers (five numeric socket addresses in voter order), ca.der,
+6.der and 6.key.der for monitoring, and 7.der and 7.key.der for delivery.
+Only group-0 needs 8.der and 8.key.der for the operator. Restrict access to
+the client directory. Keep voter private keys on their respective hosts.
+
+The address check requires five distinct non-loopback IPs per group.
+An address is not proof of a physical machine. Record the placement of
+each voter independently. CI also exercises --local-fixture on shared
+addresses. Both paths run the same state and delivery checks.
