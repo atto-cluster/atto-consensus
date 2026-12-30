@@ -189,8 +189,7 @@ The frozen copy survives checkpoints for recovery and is excluded from live
 counts. The status prefix gains two big endian 64-bit movement words, indexed
 by (key - 8) / 2 from the low bit of the first word. The paired Proxy uses
 these hints on stale receipts and keeps the same sequence and deadline.
-Fresh proxies require source reachability to discover a move. Reverse moves,
-automatic rebalancing and disjoint voter sets are unsupported. The system
+Fresh proxies can discover a completed move from destination status during source loss. Reverse moves and automatic rebalancing remain unsupported. The system
 assumes crash faults and trusted, consistently paired stores.
 
 ### Qualify a dedicated test deployment
@@ -212,3 +211,38 @@ The address check requires five distinct non-loopback IPs per group.
 An address is not proof of a physical machine. Record the placement of
 each voter independently. CI also exercises --local-fixture on shared
 addresses. Both paths run the same state and delivery checks.
+
+### Independent voter groups
+
+Use ten fresh working directories. Run atto-quorum ID --source for IDs
+1 through 5 in group 0 and atto-quorum ID --destination for IDs 1 through
+5 in group 1. Each voter opens one database and one listener. Existing
+single and paired databases are rejected in split mode.
+
+Each directory needs its own peers, ca.der, 1.der through 8.der and key.der
+as in paired mode. In remote/ supply the opposite group's public ca.der and
+1.der through 8.der. Destinations also need remote/peers in source slot order.
+Issue five distinct export-only TLS client certificates under the source CA.
+Place all five public certificates in readers/1.der through readers/5.der on
+all ten voters. Only destination ID i gets its corresponding private key as
+reader.key.der. Never reuse these credentials across clusters. All 23 public
+identities must agree in order and remain pinned across restarts. Addresses
+may change. No online rotation or independent database rollback is supported.
+
+A destination reader rotates through source voters. It requests one missing
+immutable image at a time over a pinned TLS connection. No reader can submit
+Raft, operator or actor traffic. The destination validates the key and image
+before proposing installation. Source replay reconstructs frozen images after
+crashes. Once installed, the target can restart and serve without the source.
+The Proxy consults target movement flags if source leadership cannot be
+resolved. Monitor responses are hints only. Both groups still enforce fences.
+
+The paired integration test also runs ten independent processes, stops the
+destination before freeze, restarts both groups, removes the entire source,
+and verifies delivery through a fresh Proxy after another destination restart.
+CI uses one physical runner. Separate processes do not certify host isolation.
+
+When the source has no reachable leader but some keys have already moved,
+PairedProxy forwards confirmed moves first and resumes unresolved source
+work within the same deadline. Preserve sequence and payload when
+retrying an uncertain result. A batch is never atomic across actors.

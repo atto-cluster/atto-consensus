@@ -31,6 +31,28 @@ impl Voter {
     /// A paired store is permanently tagged. Do not reinterpret an existing
     /// single-group database as a shard, even if the voter number matches.
     pub fn open_scoped(id: u64, path: &Path, validator: Option<Validator>, group: Option<u16>) -> Result<Self> {
+        Self::open_bound(id, path, validator, group, None)
+    }
+
+    /// A split deployment binds its database to the ordered public credentials
+    /// of both groups. Addresses may change, identities may not.
+    pub fn open_split(id: u64, path: &Path, validator: Option<Validator>, group: u16,
+                      pins: &[Vec<u8>]) -> Result<Self> {
+        // Two CAs, two sets of eight roles and five dedicated export readers.
+        if pins.len() != 23 || pins.iter().enumerate().any(|(i, p)|
+            p.is_empty() || p.len() > 16384 || pins[..i].contains(p)) {
+            return Err("invalid split identity set".into());
+        }
+        let mut binding = Vec::new();
+        for p in pins {
+            binding.extend((p.len() as u32).to_be_bytes());
+            binding.extend(p);
+        }
+        Self::open_bound(id, path, validator, Some(group), Some(binding))
+    }
+
+    fn open_bound(id: u64, path: &Path, validator: Option<Validator>, group: Option<u16>,
+                  binding: Option<Vec<u8>>) -> Result<Self> {
         if group.is_some_and(|g| g > 1) { return Err("unknown group".into()); }
         if !(1..=5).contains(&id) {
             return Err("invalid voter".into());
@@ -45,6 +67,7 @@ impl Voter {
         )?;
         let required = match group {
             None => "single".to_owned(),
+            Some(g) if binding.is_some() => format!("split:1:{g}"),
             Some(g) => format!("v1:4096:2:{g}"),
         };
         let layout: Option<String> = db.query_row("SELECT layout FROM routing WHERE k=1", [], |r| r.get(0)).optional()?;
@@ -53,7 +76,17 @@ impl Voter {
         } else {
             let occupied: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local)", [], |r| r.get(0))?;
             if occupied && group.is_some() { return Err("explicit migration required".into()); }
-            db.execute("INSERT INTO routing VALUES(1,?)", [required])?;
+            let tx = db.unchecked_transaction()?;
+            tx.execute("INSERT INTO routing VALUES(1,?)", [required])?;
+            if let Some(bytes) = &binding {
+                tx.execute_batch("CREATE TABLE split_identity(k INTEGER PRIMARY KEY CHECK(k=1), pins BLOB NOT NULL);")?;
+                tx.execute("INSERT INTO split_identity VALUES(1,?)", [bytes])?;
+            }
+            tx.commit()?;
+        }
+        if let Some(expected) = binding {
+            let saved: Vec<u8> = db.query_row("SELECT pins FROM split_identity WHERE k=1", [], |r| r.get(0))?;
+            if saved != expected { return Err("wrong split identities".into()); }
         }
         db.execute(
             "INSERT INTO local SELECT ?,X'' WHERE NOT EXISTS(SELECT 1 FROM local)",
@@ -258,3 +291,19 @@ impl Voter {
 }
 
 pub mod client;
+
+#[test]
+fn split_store_rejects_rebinding_and_mode_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("raft.db");
+    let mut pins: Vec<_> = (0u8..23).map(|n| vec![n]).collect();
+    drop(Voter::open_split(1, &file, None, 0, &pins).unwrap());
+    assert!(Voter::open_scoped(1, &file, None, Some(0)).is_err());
+    assert!(Voter::open_split(1, &file, None, 1, &pins).is_err());
+    pins.swap(1, 2);
+    assert!(Voter::open_split(1, &file, None, 0, &pins).is_err());
+    pins.swap(1, 2);
+    drop(Voter::open_split(1, &file, None, 0, &pins).unwrap());
+    pins[22] = pins[0].clone();
+    assert!(Voter::open_split(1, &file, None, 0, &pins).is_err());
+}

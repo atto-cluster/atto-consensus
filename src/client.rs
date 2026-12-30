@@ -60,7 +60,15 @@ impl CounterProxy {
         (leader == 1 && term != 0).then_some((id, term))
     }
     fn refresh(&mut self) -> bool {
-        let Some((id, t)) = (0..5).filter_map(|i| self.observe(i)).max_by_key(|p| p.1) else {
+        // A dead five-voter group must not cost five serial connect timeouts.
+        let proxy = &*self;
+        let observed = thread::scope(|scope| {
+            let tasks: Vec<_> = (0..5).filter_map(|i|
+                thread::Builder::new().spawn_scoped(scope, move || proxy.observe(i)).ok()
+            ).collect();
+            tasks.into_iter().filter_map(|t| t.join().ok().flatten()).max_by_key(|p| p.1)
+        });
+        let Some((id, t)) = observed else {
             return false;
         };
         if self.route == Some((id, t)) {
@@ -144,7 +152,7 @@ impl CounterProxy {
 
 /// A stable proxy to one shard. Sequence numbers are scoped to each actor.
 /// Resolve any uncertain outcome before issuing the next sequence on that actor.
-pub struct ActorProxy(CounterProxy, Identity, Option<((u64, u64), Pipeline)>);
+pub struct ActorProxy(CounterProxy, Identity, Option<((u64, u64), Pipeline)>, Option<([SocketAddr; 5], Identity)>);
 
 fn copy_identity(id: &Identity) -> Identity {
     Identity { ca: id.ca.clone(), leaf: id.leaf.clone(), key: id.key.clone() }
@@ -156,7 +164,7 @@ type Acknowledgement = Result<(u64, u64), Failure>;
 impl ActorProxy {
     pub fn new(peers: [SocketAddr; 5], monitor: Identity, client: Identity) -> Self {
         let pool = ActorPool::new((4..=263).collect(), 2, 3, copy_identity(&client)).expect("static shard bindings");
-        Self(CounterProxy { peers, monitor, binding: Binding::Shard(pool), route: None }, client, None)
+        Self(CounterProxy { peers, monitor, binding: Binding::Shard(pool), route: None }, client, None, None)
     }
 
     pub fn send(&mut self, actor: u64, sequence: u64, message: u64, budget: Duration)
@@ -175,7 +183,10 @@ pub struct PairedProxy {
 }
 
 impl PairedProxy {
-    pub fn new(routes: [ActorProxy; 2]) -> Self { Self { routes, moved: [0;2] } }
+    pub fn new(mut routes: [ActorProxy; 2]) -> Self {
+        routes[0].3 = Some((routes[1].0.peers, copy_identity(&routes[1].0.monitor)));
+        Self { routes, moved: [0;2] }
+    }
 
     pub fn send(&mut self, actor: u64, seq: u64, value: u64, budget: Duration)
         -> Result<(u64, u64), Failure>
@@ -199,8 +210,11 @@ fn moved(map: [u64; 2], id: u64) -> bool {
 impl ActorProxy {
     // Hints only. The receiving Raft group checks admission and commit.
     fn movements(&self, owner: u64) -> Option<[u64; 2]> {
-        let m = &self.0.monitor;
-        let mut io = connect(self.0.peers[owner as usize - 1], format!("voter-{owner}.test"),
+        Self::read_map(&self.0.peers, &self.0.monitor, owner)
+    }
+
+    fn read_map(peers: &[SocketAddr;5], m: &Identity, owner: u64) -> Option<[u64; 2]> {
+        let mut io = connect(peers[owner as usize - 1], format!("voter-{owner}.test"),
             m.ca.clone(), m.leaf.clone(), m.key.clone()).ok()?;
         let mut status = [0u8; 96];
         io.read_exact(&mut status).ok()?;
@@ -217,7 +231,33 @@ impl ActorProxy {
         let mut ready = self.0.route.is_some();
         let mut pause = Duration::from_millis(25);
         while !work.is_empty() && start.elapsed() < budget {
-            if !ready { ready = self.0.refresh(); }
+            if !ready {
+                ready = self.0.refresh();
+                // Installed bits are permanent. A destination follower can
+                // provide a positive hint even when no source voter survives.
+                if let (false, Some((peers, monitor)), Some(out)) =
+                    (ready, &self.3, redirects.as_deref_mut()) {
+                    if work.iter().any(|(_,item)| mobile(item.0)) {
+                        for slot in 1..=5 {
+                            if start.elapsed() >= budget { break; }
+                            if let Some(map) = Self::read_map(peers, monitor, slot) {
+                                work.retain(|&(i, item)| {
+                                    if !moved(map, item.0) { return true; }
+                                    out.push((i, item, uncertain[i]));
+                                    false
+                                });
+                                if !work.iter().any(|(_, item)| mobile(item.0)) {
+                                    break;
+                                }
+                            }
+                        }
+                        // No source leader. Return per-key failures for the
+                        // remaining source work before it consumes the
+                        // destination retry budget.
+                        if !out.is_empty() || start.elapsed() >= budget { break; }
+                    }
+                }
+            }
             if ready {
                 let route = self.0.route.expect("confirmed route");
                 if self.2.as_ref().map(|s| s.0) != Some(route) {
@@ -311,21 +351,37 @@ impl PairedProxy {
                 Ok::<(), Failure>(())
             })?;
         }
-        if !redirects.is_empty() {
+        let mut uncertain = [false; 16];
+        // Each round removes at least one actor from the source set.
+        // Service redirects before resuming unresolved source work. Keep
+        // the original deadline and never downgrade an uncertain outcome.
+        while !redirects.is_empty() {
             let mut retry = Vec::new();
-            let mut uncertain = [false; 16];
-            for (index, item, unknown) in redirects {
+            for (index, item, unknown) in redirects.drain(..) {
                 let bit = (item.0 as usize - 8) / 2;
                 self.moved[bit / 64] |= 1 << (bit % 64);
-                uncertain[index] = unknown;
+                uncertain[index] |= unknown;
                 retry.push((index, item));
             }
-            for (index, result) in b.flight(retry, start, budget, deadline, None) {
-                let result = if result.is_err() && uncertain[index] {
-                    Err(Failure::Uncertain)
-                } else { result };
-                replies.push((index, result));
+            replies.extend(b.flight(retry, start, budget, deadline, None));
+            if start.elapsed() >= budget { break; }
+            let mut resume = Vec::new();
+            replies.retain(|(i, result)| {
+                let key = items[*i].0;
+                if result.is_ok() || moved(self.moved, key) ||
+                    atto_registry::layout::Layout::paired().group(key) != Some(0) {
+                    return true;
+                }
+                uncertain[*i] |= matches!(result, Err(Failure::Uncertain));
+                resume.push((*i, items[*i]));
+                false
+            });
+            if !resume.is_empty() {
+                replies.extend(a.flight(resume, start, budget, deadline, Some(&mut redirects)));
             }
+        }
+        for (index, result) in &mut replies {
+            if result.is_err() && uncertain[*index] { *result = Err(Failure::Uncertain); }
         }
         replies.sort_by_key(|p| p.0);
         Ok(replies.into_iter().map(|p| p.1).collect())

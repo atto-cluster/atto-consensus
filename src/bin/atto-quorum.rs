@@ -9,6 +9,8 @@ mod actors;
 use counter::Counter;
 #[path = "../admission.rs"]
 mod admission;
+#[path = "../split.rs"]
+mod split;
 use atto_messaging::credits::{Credits, Grants, Permit};
 use atto_consensus::{Message, Result, Voter};
 use atto_transport::{connect, Listener};
@@ -31,8 +33,7 @@ const TICK: Duration = Duration::from_millis(100);
 const MAX_PACKET: usize = 131072;
 const STATUS: u64 = 6;
 const CLIENT: u64 = 7;
-// Both voters run in this process. Only the source replay loop may write
-// immutable committed images. Rebuild this cache after every crash.
+// Rebuild immutable committed images from source replay or a pinned source reader.
 type Bridge = Arc<std::sync::Mutex<BTreeMap<u64, Vec<u8>>>>;
 enum Event {
     Freeze(u64, u64, SyncSender<bool>),
@@ -202,7 +203,11 @@ fn main() -> Result<()> {
         .ok_or("expected voter ID")?
         .parse()?;
     match std::env::args().nth(2).as_deref() {
-        None => run(id, None, ".".as_ref(), Bridge::default()),
+        None => run(id, None, ".".as_ref(), Bridge::default(), false),
+        Some(mode @ ("--source" | "--destination")) if std::env::args().len() == 3 => {
+            let group = u16::from(mode == "--destination");
+            run(id, Some(group), ".".as_ref(), Bridge::default(), true)
+        }
         Some("--paired") if std::env::args().len() == 3 => {
             if std::path::Path::new("raft.db").exists() {
                 return Err("do not split an existing single-group store".into());
@@ -215,18 +220,18 @@ fn main() -> Result<()> {
             let bridge = Bridge::default();
             let source = bridge.clone();
             thread::spawn(move || {
-                if let Err(e) = run(id, Some(0), "group-0".as_ref(), source) {
+                if let Err(e) = run(id, Some(0), "group-0".as_ref(), source, false) {
                     eprintln!("group 0 stopped: {e}");
                 }
                 std::process::exit(1);
             });
-            run(id, Some(1), "group-1".as_ref(), bridge)
+            run(id, Some(1), "group-1".as_ref(), bridge, false)
         }
-        _ => Err("expected voter ID and optional --paired".into()),
+        _ => Err("expected voter ID and optional --paired, --source or --destination".into()),
     }
 }
 
-fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge) -> Result<()> {
+fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split_mode: bool) -> Result<()> {
     let peers = atto_discovery::seeds::voters(&fs::read_to_string(dir.join("peers"))?)?;
     if !(1..=5).contains(&id) || peers.len() != 5 {
         return Err("expected five peers".into());
@@ -237,17 +242,30 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge) -> Re
     let ca = fs::read(dir.join("ca.der"))?;
     let key = fs::read(dir.join("key.der"))?;
     let cert = certs[id as usize - 1].clone();
-    let pins = certs
+    let split_config = if split_mode {
+        Some(split::Config::read(dir, group.ok_or("missing group")?)?)
+    } else { None };
+    let mut pins: Vec<_> = certs
         .iter()
         .enumerate()
         .map(|(i, c)| (i as u64 + 1, c.clone()))
         .collect();
+    if let Some(cfg) = &split_config {
+        if group == Some(0) {
+            pins.extend(cfg.pins[18..].iter().enumerate().map(|(i, c)| (9+i as u64, c.clone())));
+        }
+    }
     let tls = Arc::new(
         Listener::with_peers(ca.clone(), cert.clone(), key.clone(), pins)
             .map_err(|e| e.to_string())?,
     );
     let socket = TcpListener::bind(peers[id as usize - 1].resolve()?.as_slice())?;
-    let mut v = Voter::open_scoped(id, &dir.join("raft.db"), Some(Counter::valid), group)?;
+    let mut v = if let Some(cfg) = split_config {
+        let voter = Voter::open_split(id, &dir.join("raft.db"), Some(Counter::valid),
+            group.ok_or("missing group")?, &cfg.pins)?;
+        cfg.pull(id as usize, bridge.clone());
+        voter
+    } else { Voter::open_scoped(id, &dir.join("raft.db"), Some(Counter::valid), group)? };
     let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
     let mut actor = Counter::default();
     // Flush startup Ready before replay or local checkpointing. The event
@@ -274,6 +292,7 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge) -> Re
     let pool = credits.clone();
     let grants = Arc::new(Grants::default());
     let sessions = grants.clone();
+    let exports = bridge.clone();
     thread::spawn(move || {
         let mut tasks: Vec<thread::JoinHandle<()>> = vec![];
         for sock in socket.incoming().flatten() {
@@ -283,9 +302,12 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge) -> Re
             }
             let (tls, tx, pool) = (tls.clone(), tx.clone(), pool.clone());
             let sessions = sessions.clone();
+            let exports = exports.clone();
             tasks.push(thread::spawn(move || {
                 if let Ok((peer, stream)) = tls.identify(sock) {
-                    if peer != id {
+                    if (9..=13).contains(&peer) {
+                        if split_mode && group == Some(0) { let _ = split::serve(stream, &exports); }
+                    } else if peer != id {
                         let _ = handle(group, id, sessions, pool, peer, stream, tx);
                     }
                 }
