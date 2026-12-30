@@ -2,6 +2,9 @@
 //! from committed entries in the local persistent Raft log.
 #[path = "../decision.rs"]
 mod decision;
+#[path = "../admission.rs"]
+mod admission;
+use atto_messaging::credits::{Credits, Permit};
 use atto_consensus::{Message, Result, Voter};
 use atto_transport::{connect, Listener};
 use atto_wire::{Frame, Kind};
@@ -26,9 +29,9 @@ const CLIENT: u64 = 7;
 enum Event {
     Peer(u64, Box<Message>),
     Inspect(SyncSender<[u64; 4]>),
-    Request(Frame, SyncSender<Kind>),
+    Request(Frame, SyncSender<Kind>, Permit, u64),
 }
-fn handle(peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
+fn handle(id: u64, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     match peer {
         STATUS => {
@@ -42,27 +45,7 @@ fn handle(peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Re
             }
             io.flush()
         }
-        CLIENT => loop {
-            let mut f = Frame::read(&mut io)?;
-            if f.kind != Kind::Send
-                || f.schema != 1
-                || f.sender != 2
-                || f.actor != 3
-                || f.payload.len() != 8
-            {
-                return Err(invalid());
-            }
-            let (reply, rx) = mpsc::sync_channel(1);
-            f.kind = match tx.try_send(Event::Request(f.clone(), reply)) {
-                Ok(()) => rx
-                    .recv_timeout(Duration::from_secs(4))
-                    .map_err(|_| invalid())?,
-                Err(mpsc::TrySendError::Full(_)) => Kind::Full,
-                Err(_) => return Err(invalid()),
-            };
-            f.payload.clear();
-            f.write(&mut io)?;
-        },
+        CLIENT => admission::serve(id, io, tx, credits),
         _ => loop {
             let mut len = [0; 4];
             io.read_exact(&mut len)?;
@@ -140,6 +123,7 @@ struct Counter {
     seen: BTreeMap<u64, u64>,
 }
 struct Pending {
+    _permit: Permit,
     term: u64,
     id: u64,
     value: u64,
@@ -231,6 +215,8 @@ fn main() -> Result<()> {
         }
     }
     let (tx, rx) = mpsc::sync_channel(128);
+    let credits = Credits::new(16, 16 * 8);
+    let pool = credits.clone();
     thread::spawn(move || {
         let mut tasks: Vec<thread::JoinHandle<()>> = vec![];
         for sock in socket.incoming().flatten() {
@@ -238,11 +224,11 @@ fn main() -> Result<()> {
             if tasks.len() >= 64 {
                 continue;
             }
-            let (tls, tx) = (tls.clone(), tx.clone());
+            let (tls, tx, pool) = (tls.clone(), tx.clone(), pool.clone());
             tasks.push(thread::spawn(move || {
                 if let Ok((peer, stream)) = tls.identify(sock) {
                     if peer != id {
-                        let _ = handle(peer, stream, tx);
+                        let _ = handle(id, pool, peer, stream, tx);
                     }
                 }
             }));
@@ -259,6 +245,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        credits.publish(v.leader().then_some(v.term()));
         pending.retain(|_, p| p.term == v.term() && v.leader() && p.until > Instant::now());
         for m in v.flush()? {
             if let Some(l) = links.get(&m.to) {
@@ -277,12 +264,12 @@ fn main() -> Result<()> {
                 let _ =
                     reply.try_send([u64::from(v.leader()), v.term(), actor.applied, actor.total]);
             }
-            Ok(Event::Request(f, reply)) => {
+            Ok(Event::Request(f, reply, permit, deadline)) => {
                 if !v.leader() || f.epoch != v.term() || f.incarnation != id {
                     let _ = reply.try_send(Kind::Stale);
                     continue;
                 }
-                if pending.len() >= 16 {
+                if admission::now() >= deadline || pending.len() >= 16 {
                     let _ = reply.try_send(Kind::Full);
                     continue;
                 }
@@ -294,6 +281,7 @@ fn main() -> Result<()> {
                     pending.insert(
                         v.last_index(),
                         Pending {
+                            _permit: permit,
                             term: v.term(),
                             id: f.correlation,
                             value: u64::from_be_bytes(f.payload[..].try_into()?),

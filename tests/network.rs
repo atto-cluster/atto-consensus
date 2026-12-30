@@ -185,11 +185,86 @@ fn quorum_restart() {
     let (first, t) = proxy.increment(1, delta, Duration::from_secs(20)).unwrap();
     let first = first as usize - 1;
     all(10);
+    use atto_wire::{v2::{Offer, Request}, Frame, Kind};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let open = |i: usize| {
+        connect(peers[i], format!("voter-{}.test", i + 1), ca.der().to_vec(),
+            ids[6].0.clone(), ids[6].1.clone()).unwrap()
+    };
+    let session = |i: usize| {
+        let mut io = open(i);
+        let hello = Offer { min: 2, max: 2, schema: 1 };
+        hello.write(&mut io).unwrap();
+        assert_eq!(Offer::read(&mut io).unwrap(), hello);
+        io
+    };
+    let deadline = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 10000;
+    let reserve = |correlation| Request {
+        cancel: false,
+        deadline_ms: deadline(),
+        frame: Frame {
+            kind: Kind::Send, actor: 3, sender: 2, schema: 1, correlation,
+            epoch: t, incarnation: first as u64 + 1, payload: Vec::new(),
+        },
+    };
+    let mut held = Vec::new();
+    for id in 101..117 {
+        let mut io = session(first);
+        let req = reserve(id);
+        req.write(1, &mut io).unwrap();
+        assert_eq!(Frame::read(&mut io).unwrap().kind, Kind::Admitted);
+        held.push((io, req));
+    }
+    let mut legacy = open(first);
+    let mut old = reserve(200).frame;
+    old.payload = 99u64.to_be_bytes().to_vec();
+    old.write(&mut legacy).unwrap();
+    assert_eq!(Frame::read(&mut legacy).unwrap().kind, Kind::Full);
+    let mut waiting = session(first);
+    let mut extra = reserve(117);
+    extra.write(1, &mut waiting).unwrap();
+    let (mut connection, mut cancel) = held.pop().unwrap();
+    cancel.cancel = true;
+    cancel.write(1, &mut connection).unwrap();
+    assert_eq!(Frame::read(&mut waiting).unwrap().kind, Kind::Admitted);
+    extra.frame.payload = delta.to_be_bytes().to_vec();
+    // A sender cannot change the reservation identity to a committed delivery.
+    extra.frame.correlation = 1;
+    extra.write(1, &mut waiting).unwrap();
+    assert!(Frame::read(&mut waiting).is_err());
+    let mut expired = reserve(300);
+    expired.deadline_ms = 1;
+    expired.frame.payload = 99u64.to_be_bytes().to_vec();
+    let mut late = session(first);
+    expired.write(1, &mut late).unwrap();
+    assert_eq!(Frame::read(&mut late).unwrap().kind, Kind::Full);
+    let (_, mut abandoned) = held.pop().unwrap();
+    abandoned.frame.payload = 99u64.to_be_bytes().to_vec();
+    println!("16 shared credits, legacy Full, cancellation, identity and expiry checked");
     nodes[first] = None;
+    drop(held);
     let (second, t2) = proxy.increment(1, delta, Duration::from_secs(20)).unwrap();
     let second = second as usize - 1;
     assert_ne!(first, second);
     assert!(t2 > t);
+    let mut owner = session(second);
+    abandoned.write(1, &mut owner).unwrap();
+    assert_eq!(Frame::read(&mut owner).unwrap().kind, Kind::Stale);
+    abandoned.frame.epoch = t;
+    abandoned.frame.incarnation = second as u64 + 1;
+    abandoned.deadline_ms = deadline();
+    abandoned.write(1, &mut owner).unwrap();
+    assert_eq!(Frame::read(&mut owner).unwrap().kind, Kind::Stale);
+    let mut live = reserve(2);
+    live.frame.epoch = t2;
+    live.frame.incarnation = second as u64 + 1;
+    live.write(1, &mut owner).unwrap();
+    assert_eq!(Frame::read(&mut owner).unwrap().kind, Kind::Admitted);
+    live.frame.payload = 20u64.to_be_bytes().to_vec();
+    live.write(1, &mut owner).unwrap();
+    assert_eq!(Frame::read(&mut owner).unwrap().kind, Kind::Processed);
+    live.write(1, &mut owner).unwrap();
+    assert_eq!(Frame::read(&mut owner).unwrap().kind, Kind::Processed);
     proxy.increment(2, 20, Duration::from_secs(15)).unwrap();
     nodes[first] = launch(first);
     all(30);
