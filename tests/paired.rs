@@ -251,4 +251,38 @@ fn paired_groups_move_and_recover_independently() {
     fresh.send(8, 4, 2, budget).unwrap();
     verify(92);
     println!("live move 8: fenced source, minority denied, recovered 19 -> 45 -> 92");
+
+    drop(_restored);
+    qualify_empty_pair();
+}
+
+fn qualify_empty_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut held = vec![];
+    let groups = [Group::new(dir.path(), 0, &mut held), Group::new(dir.path(), 1, &mut held)];
+    let client = dir.path().join("client");
+    for (i, group) in groups.iter().enumerate() {
+        let path = client.join(format!("group-{i}"));
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("ca.der"), &group.ca).unwrap();
+        fs::write(path.join("peers"), group.peers.iter().map(ToString::to_string)
+            .collect::<Vec<_>>().join("\n")).unwrap();
+        for role in 6..=if i == 0 { 8 } else { 7 } {
+            let m = group.identity(role);
+            fs::write(path.join(format!("{role}.der")), m.leaf).unwrap();
+            fs::write(path.join(format!("{role}.key.der")), m.key).unwrap();
+        }
+    }
+    drop(held);
+    let _nodes: Vec<_> = (0..5).map(|i| start(&dir.path().join(i.to_string()),
+        i+1, groups[0].peers[i], true)).collect();
+    let check = |mode| std::process::Command::new(env!("CARGO_BIN_EXE_atto-qualify"))
+        .arg(mode).arg(&client).status().unwrap().success();
+    let distinct = std::env::var_os("ATTO_BRIDGE").is_some() && !process::mixed();
+    if distinct {
+        assert!(check("--move-on-empty-cluster"));
+    } else {
+        assert!(!check("--move-on-empty-cluster"));
+        assert!(check("--local-fixture"));
+    }
 }
