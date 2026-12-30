@@ -351,21 +351,37 @@ impl PairedProxy {
                 Ok::<(), Failure>(())
             })?;
         }
-        if !redirects.is_empty() {
+        let mut uncertain = [false; 16];
+        // Each round removes at least one actor from the source set.
+        // Service redirects before resuming unresolved source work. Keep
+        // the original deadline and never downgrade an uncertain outcome.
+        while !redirects.is_empty() {
             let mut retry = Vec::new();
-            let mut uncertain = [false; 16];
-            for (index, item, unknown) in redirects {
+            for (index, item, unknown) in redirects.drain(..) {
                 let bit = (item.0 as usize - 8) / 2;
                 self.moved[bit / 64] |= 1 << (bit % 64);
-                uncertain[index] = unknown;
+                uncertain[index] |= unknown;
                 retry.push((index, item));
             }
-            for (index, result) in b.flight(retry, start, budget, deadline, None) {
-                let result = if result.is_err() && uncertain[index] {
-                    Err(Failure::Uncertain)
-                } else { result };
-                replies.push((index, result));
+            replies.extend(b.flight(retry, start, budget, deadline, None));
+            if start.elapsed() >= budget { break; }
+            let mut resume = Vec::new();
+            replies.retain(|(i, result)| {
+                let key = items[*i].0;
+                if result.is_ok() || moved(self.moved, key) ||
+                    atto_registry::layout::Layout::paired().group(key) != Some(0) {
+                    return true;
+                }
+                uncertain[*i] |= matches!(result, Err(Failure::Uncertain));
+                resume.push((*i, items[*i]));
+                false
+            });
+            if !resume.is_empty() {
+                replies.extend(a.flight(resume, start, budget, deadline, Some(&mut redirects)));
             }
+        }
+        for (index, result) in &mut replies {
+            if result.is_err() && uncertain[*index] { *result = Err(Failure::Uncertain); }
         }
         replies.sort_by_key(|p| p.0);
         Ok(replies.into_iter().map(|p| p.1).collect())

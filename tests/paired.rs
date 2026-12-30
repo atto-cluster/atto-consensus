@@ -237,7 +237,7 @@ fn paired_groups_move_and_recover_independently() {
     for i in 0..5 { if cold[i].is_none() { cold[i] = launch(i); } }
     let receipts = proxy.send_batch(&[(8,3,7), (9,2,3), (10,2,3)], budget).unwrap();
     assert_eq!(receipts.len(), 3);
-    assert!(receipts.iter().all(Result::is_ok));
+    assert!(receipts.iter().all(Result::is_ok), "{receipts:?}");
     let verify = |expected: u64| {
         let left: u64 = (10..=262).step_by(2).map(|n| 2*n + 3).sum();
         let right: u64 = (9..=263).step_by(2).map(|n| 2*n + 3).sum();
@@ -345,7 +345,7 @@ fn disjoint_groups() {
     let dst = start_group(1);
     agree(&target, 3, 20);
     drop(src);
-    let batch = proxy.send_batch(&[(8,1,11), (9,2,3), (262,2,1), (10,1,99)], budget).unwrap();
+    let batch = proxy.send_batch(&[(8,1,11), (9,2,3), (262,2,1), (10,1,99)], Duration::from_secs(15)).unwrap();
     assert_eq!(batch.len(), 4);
     assert!(batch[..3].iter().all(Result::is_ok), "{batch:?}");
     assert!(batch[3].is_err());

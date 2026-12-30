@@ -243,6 +243,6 @@ and verifies delivery through a fresh Proxy after another destination restart.
 CI uses one physical runner. Separate processes do not certify host isolation.
 
 When the source has no reachable leader but some keys have already moved,
-PairedProxy returns unresolved source results early so the migrated keys
-can use the remaining batch deadline. Preserve sequence and payload when
+PairedProxy forwards confirmed moves first and resumes unresolved source
+work within the same deadline. Preserve sequence and payload when
 retrying an uncertain result. A batch is never atomic across actors.
