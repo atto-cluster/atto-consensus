@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 atto-discovery = { git = "https://github.com/atto-cluster/atto-discovery.git", rev = "916f2c783e5aca4b502cc3dab85a383f89a38ea9" }
-atto-node = { git = "https://github.com/atto-cluster/atto-node.git", rev = "cc1ac1e05d6762861addae35de18a4c1a5d7a9d9" }
-atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "c8e3dd6a34bff006477b0bb18a4c47fd93fdfe89" }
+atto-node = { git = "https://github.com/atto-cluster/atto-node.git", rev = "9f59ec59724fa292ad30d8c727eca2508d1e565e" }
+atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "a6714a15bb347aa7e34dcb5ed56e943bb366a431" }
 crc32fast = "1.4"
 # Transport's existing v1 Proxy exposes this revision in its return type.
 wire-legacy = { package = "atto-wire", git = "https://github.com/atto-cluster/atto-wire.git", rev = "aab6ab0dd1571da40d1ad1b95183947416786fa3" }
