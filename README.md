@@ -142,3 +142,9 @@ Start a fresh cluster with `atto-quorum ID --paired`. Each of the five processes
 Layout v1 maps 4096 logical buckets onto two replica groups. Actor IDs 4 and 6 route to group 0, IDs 3, 5 and 7 to group 1. Use PairedProxy with group-scoped credentials in group order for hosted actors. The legacy counter proxy connects to group 1. Reject wrong-group writes before reserving credits. Leadership changes move every bucket in the selected group. Bucket reassignment between groups is not supported.
 
 Only the separately pinned operator certificate 8 can initiate a transfer. On a new TLS session to the current leader send the current term and target voter as two big-endian u64 words. Response byte 1 means transfer started, 0 means refused. Stop issuing new work to the old leader. Wait for a higher committed term before considering the handoff complete. If a transfer aborts, rediscovery can revalidate the exact original route. In-flight operations still require same-ID reconciliation.
+
+### Keyed Atto actors
+
+IDs 8 through 263 activate separate Fold instances on their first successful delivery. The same schema 3 Proxy sends sequence 1 per key, then consecutive IDs. Each group keeps a single hot keyed instance. Switching keys passivates the previous instance to an in-memory record with its sequence, last message and state. The Raft log and ATTOSHR3 checkpoints supply durability. Passivation never retires a delivery receipt. The keyed section is limited to 32 KiB. Older shard images initialize an empty keyed section.
+
+Monitor words nine and ten provide the local key count and wrapping sum of values for diagnostic checks. These are not linearizable reads. New keyed IDs require upgrading every voter before first use.

@@ -60,10 +60,10 @@ impl Group {
         ActorProxy::new(self.peers, self.identity(6), self.identity(7))
     }
 
-    fn status(&self, i: usize) -> Option<[u64; 8]> {
+    fn status(&self, i: usize) -> Option<[u64; 10]> {
         let m = self.identity(6);
         let mut io = connect(self.peers[i], format!("voter-{}.test", i+1), m.ca, m.leaf, m.key).ok()?;
-        let mut result = [0; 8];
+        let mut result = [0; 10];
         for v in &mut result {
             let mut buf = [0; 8];
             io.read_exact(&mut buf).ok()?;
@@ -97,6 +97,20 @@ fn paired_groups_move_and_recover_independently() {
     let budget = Duration::from_secs(25);
     let (old, epoch) = proxy.send(6, 1, 10, budget).unwrap();
     let stable = proxy.send(7, 1, 10, budget).unwrap();
+    wait("all voters ready before transfer", || {
+        (0..5).all(|i| a.status(i).is_some_and(|s| s[6] == 10)
+            && b.status(i).is_some_and(|s| s[7] == 10)).then_some(())
+    });
+    // Even with the right server CA a client from the other domain cannot
+    // obtain the monitor response.
+    let wrong = b.identity(6);
+    if let Ok(mut stream) = connect(a.peers[old as usize - 1], format!("voter-{old}.test"),
+        a.ca.clone(), wrong.leaf, wrong.key) {
+        assert!(stream.read_exact(&mut [0u8; 8]).is_err());
+    }
+    for id in 8..=263 {
+        proxy.send(id, 1, id, budget).unwrap();
+    }
     let target = (1..=5).find(|&n| n != old && n != stable.0).unwrap();
     let mut misrouted = ActorPool::new(vec![7], 2, 3, a.identity(7)).unwrap();
     assert!(misrouted.install(epoch, old, vec![(a.peers[old as usize-1], format!("voter-{old}.test"))]));
@@ -122,6 +136,17 @@ fn paired_groups_move_and_recover_independently() {
             && b.status(i).is_some_and(|s| s[6] == 0 && s[7] == fold)).then_some(())
     });
     converge(85, 54);
+    let check_keys = |factor: u64, extra: u64| {
+        for (group, group_ref) in [&a, &b].into_iter().enumerate() {
+            let total: u64 = (8..=263).filter(|key| key % 2 == group as u64)
+                .map(|key| key*factor + extra).sum();
+            wait("virtual actor state", || {
+                (0..5).all(|i| group_ref.status(i).is_some_and(|v|
+                    v[8] == 128 && v[9] == total)).then_some(())
+            });
+        }
+    };
+    check_keys(1, 0);
     drop(nodes);
     let _cold: Vec<_> = (0..5).map(launch).collect();
     proxy.send(6, 72, 1, budget).unwrap();
@@ -129,5 +154,12 @@ fn paired_groups_move_and_recover_independently() {
     proxy.send(6, 73, 2, budget).unwrap();
     proxy.send(7, 4, 12, budget).unwrap();
     converge(87, 120);
+    check_keys(1, 0);
+    for id in (8..=263).rev() {
+        proxy.send(id, 1, id, budget).unwrap();
+        proxy.send(id, 2, 3, budget).unwrap();
+    }
+    check_keys(2, 3);
+    println!("virtual keys 256 restored across two groups, replayed and advanced");
     println!("paired groups recovered sum 87 and fold 120 after controlled transfer, owner death and full restart");
 }
