@@ -33,7 +33,7 @@ const STATUS: u64 = 6;
 const CLIENT: u64 = 7;
 enum Event {
     Peer(u64, Box<Message>),
-    Inspect(SyncSender<[u64; 7]>),
+    Inspect(SyncSender<[u64; 8]>),
     Request(Frame, SyncSender<Kind>, Permit, u64),
 }
 fn handle(id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
@@ -293,10 +293,10 @@ fn main() -> Result<()> {
                 let _ = v.step(peer, *msg);
             }
             Ok(Event::Inspect(reply)) => {
-                let [register, peak, sum] = actors::values(&actor.actors);
+                let [register, peak, sum, fold] = actors::values(&actor.actors);
                 let _ = reply.try_send([
                     u64::from(authorized), v.term(), actor.applied, actor.total,
-                    register, peak, sum,
+                    register, peak, sum, fold,
                 ]);
             }
             Ok(Event::Request(f, reply, permit, deadline)) => {
