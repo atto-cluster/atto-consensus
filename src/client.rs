@@ -189,10 +189,14 @@ impl ActorProxy {
               budget: Duration, deadline: u64) -> Vec<(usize, Acknowledgement)> {
         let mut done = Vec::new();
         let mut uncertain = [false; 16];
+        // A pipeline failure does not invalidate the sequential pool.
+        // Preserve its installed term so refresh can confirm the same leader.
+        let mut ready = self.0.route.is_some();
         let mut pause = Duration::from_millis(25);
         while !work.is_empty() && start.elapsed() < budget {
-            if self.0.route.is_none() { self.0.refresh(); }
-            if let Some(route) = self.0.route {
+            if !ready { ready = self.0.refresh(); }
+            if ready {
+                let route = self.0.route.expect("confirmed route");
                 if self.2.as_ref().map(|s| s.0) != Some(route) {
                     self.2 = Pipeline::open(self.0.peers[route.0 as usize - 1],
                         copy_identity(&self.1), route.0, route.1).ok().map(|p| (route, p));
@@ -209,7 +213,7 @@ impl ActorProxy {
                                 Receipt::Processed => done.push((index, Ok(route))),
                                 Receipt::Full => retry.push((index, item)),
                                 _ => {
-                                    self.0.route = None;
+                                    ready = false;
                                     self.2 = None;
                                     retry.push((index, item));
                                 }
@@ -221,7 +225,7 @@ impl ActorProxy {
                         if error == Failure::Uncertain {
                             for &(index, _) in &work { uncertain[index] = true; }
                         }
-                        self.0.route = None;
+                        ready = false;
                         self.2 = None;
                     }
                 }

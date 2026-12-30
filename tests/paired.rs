@@ -131,6 +131,11 @@ fn paired_groups_move_and_recover_independently() {
     assert_eq!(proxy.send_batch(&[(8, 2, 90), (8, 2, 91)], budget), Err(Failure::Invalid));
     let replay = [(9, 1, 9), (8, 1, 8)];
     assert_eq!(proxy.send_batch(&replay, budget).unwrap(), vec![Ok(stable), Ok((old, epoch))]);
+    // Outlive the daemon's five-second idle read timeout. Reopening the
+    // pipeline must work even while the sequential pool has the same term.
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(proxy.send_batch(&replay, budget).unwrap(), vec![Ok(stable), Ok((old, epoch))]);
+    println!("batch proxy reconnected both idle sessions at unchanged terms");
     let target = (1..=5).find(|&n| n != old && n != stable.0).unwrap();
     let mut misrouted = ActorPool::new(vec![7], 2, 3, a.identity(7)).unwrap();
     assert!(misrouted.install(epoch, old, vec![(a.peers[old as usize-1], format!("voter-{old}.test"))]));
