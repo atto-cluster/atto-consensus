@@ -4,7 +4,7 @@
 mod decision;
 #[path = "../admission.rs"]
 mod admission;
-use atto_messaging::credits::{Credits, Permit};
+use atto_messaging::credits::{Credits, Grants, Permit};
 use atto_consensus::{Message, Result, Voter};
 use atto_transport::{connect, Listener};
 use atto_wire::{Frame, Kind};
@@ -31,7 +31,7 @@ enum Event {
     Inspect(SyncSender<[u64; 4]>),
     Request(Frame, SyncSender<Kind>, Permit, u64),
 }
-fn handle(id: u64, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
+fn handle(id: u64, grants: Arc<Grants>, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, tx: SyncSender<Event>) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     match peer {
         STATUS => {
@@ -45,7 +45,7 @@ fn handle(id: u64, credits: Arc<Credits>, peer: u64, mut io: impl Read + Write, 
             }
             io.flush()
         }
-        CLIENT => admission::serve(id, io, tx, credits),
+        CLIENT => admission::serve(id, io, tx, credits, grants),
         _ => loop {
             let mut len = [0; 4];
             io.read_exact(&mut len)?;
@@ -217,6 +217,8 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(128);
     let credits = Credits::new(16, 16 * 8);
     let pool = credits.clone();
+    let grants = Arc::new(Grants::default());
+    let sessions = grants.clone();
     thread::spawn(move || {
         let mut tasks: Vec<thread::JoinHandle<()>> = vec![];
         for sock in socket.incoming().flatten() {
@@ -225,10 +227,11 @@ fn main() -> Result<()> {
                 continue;
             }
             let (tls, tx, pool) = (tls.clone(), tx.clone(), pool.clone());
+            let sessions = sessions.clone();
             tasks.push(thread::spawn(move || {
                 if let Ok((peer, stream)) = tls.identify(sock) {
                     if peer != id {
-                        let _ = handle(id, pool, peer, stream, tx);
+                        let _ = handle(id, sessions, pool, peer, stream, tx);
                     }
                 }
             }));
@@ -238,6 +241,7 @@ fn main() -> Result<()> {
     loop {
         if Instant::now() >= next {
             v.tick();
+            grants.reap(v.leader().then_some(v.term()), Instant::now());
             next = Instant::now() + TICK;
             for (&to, l) in &links {
                 if l.down.swap(false, Ordering::AcqRel) {

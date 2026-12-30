@@ -2,19 +2,24 @@
 //! this specific state machine deduplicates the identical delivery ID/value.
 use atto_transport::{
     connect,
-    proxy::{Failure, Identity, Proxy},
+    proxy::{Failure, Identity, Proxy, CreditProxy},
 };
 use wire_legacy::Kind;
 use std::{
     io::Read,
     net::SocketAddr,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+enum Binding {
+    Legacy(Proxy),
+    Credit(CreditProxy),
+}
+
 pub struct CounterProxy {
     peers: [SocketAddr; 5],
     monitor: Identity,
-    binding: Proxy,
+    binding: Binding,
     route: Option<(u64, u64)>,
 }
 impl CounterProxy {
@@ -22,10 +27,20 @@ impl CounterProxy {
         Self {
             peers,
             monitor,
-            binding: Proxy::new(3, 2, client),
+            binding: Binding::Legacy(Proxy::new(3, 2, client)),
             route: None,
         }
     }
+    /// Opt in to v2 inline admission. No downgrade or new delivery ID on retry.
+    pub fn with_credits(peers: [SocketAddr; 5], monitor: Identity, client: Identity) -> Self {
+        Self {
+            peers,
+            monitor,
+            binding: Binding::Credit(CreditProxy::new(3, 2, 1, client)),
+            route: None,
+        }
+    }
+
     fn observe(&self, i: usize) -> Option<(u64, u64)> {
         let id = i as u64 + 1;
         let mut io = connect(
@@ -49,11 +64,12 @@ impl CounterProxy {
         if self.route == Some((id, t)) {
             return true;
         }
-        if !self.binding.install(
-            t,
-            id,
-            vec![(self.peers[id as usize - 1], format!("voter-{id}.test"))],
-        ) {
+        let endpoints = vec![(self.peers[id as usize - 1], format!("voter-{id}.test"))];
+        let installed = match &mut self.binding {
+            Binding::Legacy(p) => p.install(t, id, endpoints),
+            Binding::Credit(p) => p.install(t, id, endpoints),
+        };
+        if !installed {
             return false;
         }
         self.route = Some((id, t));
@@ -71,6 +87,13 @@ impl CounterProxy {
             return Err(Failure::Invalid);
         }
         let start = Instant::now();
+        let deadline = if matches!(&self.binding, Binding::Credit(_)) {
+            let end = SystemTime::now().checked_add(budget).ok_or(Failure::Invalid)?;
+            u64::try_from(end.duration_since(UNIX_EPOCH).map_err(|_| Failure::Invalid)?.as_millis())
+                .map_err(|_| Failure::Invalid)?
+        } else {
+            0
+        };
         let mut delay = Duration::from_millis(25);
         let mut uncertain = false;
         let mut ready = self.route.is_some();
@@ -79,7 +102,11 @@ impl CounterProxy {
                 ready = self.refresh()
             }
             if ready && start.elapsed() < budget {
-                match self.binding.send(1, delivery, delta.to_be_bytes().to_vec()) {
+                let result = match &mut self.binding {
+                    Binding::Legacy(p) => p.send(1, delivery, delta.to_be_bytes().to_vec()),
+                    Binding::Credit(p) => p.send(delivery, delta, deadline),
+                };
+                match result {
                     Ok(Kind::Processed) => return Ok(self.route.unwrap()),
                     Ok(Kind::Full) => {}
                     Ok(Kind::Stale) => {
