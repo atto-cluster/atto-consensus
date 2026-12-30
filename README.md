@@ -97,7 +97,7 @@ Atto Cluster must operate both with and without OCI containers. Native host proc
 
 ## Replicated counter admission
 
-On the authenticated counter connection, send an ATTO v2 offer for schema 1 before any requests. A legacy length-prefixed v1 stream remains immediate-only. Both protocols share 16 permits of eight bytes each. The leader waits at most three seconds for capacity on a v2 request, subject to the Unix millisecond deadline. The consensus thread never waits for a sender.
+On the authenticated counter connection, send an ATTO v2 offer for schema 1 before any requests. A legacy length-prefixed v1 stream remains immediate-only. Both protocols share 16 slots and 1024 payload bytes. The leader waits at most three seconds for capacity on a v2 request, subject to the Unix millisecond deadline. The consensus thread never waits for a sender.
 
 Send eight bytes inline or send an empty reservation and await Admitted. Follow a grant on the same session with exactly the same fields and deadline and either an eight-byte delta or a cancellation. Cancellation closes the session without proposing. Full includes expired requests. Stale requires route discovery. Only Processed confirms application. After an uncertain outcome, retry the identical ID and delta. A deadline cannot roll back a proposal. Credits bound local reservations and pending confirmations, not durable log size.
 
@@ -110,3 +110,9 @@ Stop all old writers before upgrading the five voters together. Back up every da
 Sender 2 must allocate increasing nonzero delivery IDs across restarts. Keep at most 1024 IDs in flight or awaiting retry. The 1024 highest accepted IDs retain their values. Eviction permanently retires every ID through the largest evicted ID, including gaps. An older operation cannot execute again or recover an acknowledgement. An uncertain result outside the retry window needs reconciliation.
 
 Each voter checkpoints every 64 applied entries after activation. One transaction replaces the image and removes the committed prefix. The image includes the index, total, retirement watermark, sorted retained IDs and deltas, plus CRC32 for accidental corruption. Snapshot transfer uses authenticated voter links. Only a matching committed command can acknowledge a client. The transport receipt only reports delivery to the peer queue.
+
+## Batched counter increments
+
+On a v2 client session negotiate schema 2 for inline batches only. A request contains 1 to 128 big-endian u64 deltas. Its nonzero correlation is the first delivery ID and each following delta increments that ID by one without wrapping. A batch reserves one slot and its full encoded payload byte count. The server checks the complete range before applying any new increments. A conflicting duplicate, retired ID or arithmetic overflow prevents the entire batch from applying. Only Processed confirms success. Repeat identical IDs and deltas after an uncertain write.
+
+The network test sends 100,000 increments in 782 batches, stops the elected leader halfway through, repeats the last acknowledged ID through the new leader, restores the former leader, checks all databases, restarts the group and retries the final ID. The 2 MiB SQLite threshold is a regression check for this workload. It excludes journal files and is not a general storage guarantee.

@@ -49,10 +49,13 @@ pub fn serve(
     // Legacy bounded lengths always begin with zero. Never downgrade a failed offer.
     let mut tag = [0];
     io.read_exact(&mut tag)?;
+    let mut schema = 1;
     let v2 = match tag[0] {
         b'A' => {
             let offered = Offer::read(tag.as_slice().chain(&mut io))?;
-            let local = Offer { min: 2, max: 2, schema: 1 };
+            schema = offered.schema;
+            if !matches!(schema, 1 | 2) { return Err(invalid()); }
+            let local = Offer { min: 2, max: 2, schema };
             local.negotiate(offered)?;
             local.write(&mut io)?;
             true
@@ -63,7 +66,7 @@ pub fn serve(
     let mut first = true;
     loop {
         let (mut f, deadline) = if v2 {
-            let request = Request::read(1, &mut io)?;
+            let request = Request::read(schema, &mut io)?;
             if request.cancel {
                 return Err(invalid());
             }
@@ -74,9 +77,16 @@ pub fn serve(
         } else {
             (Frame::read(&mut io)?, u64::MAX)
         };
-        let reserve = v2 && f.payload.is_empty();
-        if f.kind != Kind::Send || f.schema != 1 || f.sender != 2 || f.actor != 3
-            || (!reserve && f.payload.len() != 8)
+        let reserve = v2 && schema == 1 && f.payload.is_empty();
+        let bytes = f.payload.len();
+        let inline = match schema {
+            1 => bytes == 8,
+            2 => (8..=1024).contains(&bytes) && bytes % 8 == 0
+                && f.correlation.checked_add((bytes / 8 - 1) as u64).is_some(),
+            _ => false,
+        };
+        if f.kind != Kind::Send || f.schema != schema || f.sender != 2 || f.actor != 3
+            || (!reserve && !inline)
         {
             return Err(invalid());
         }
@@ -87,7 +97,7 @@ pub fn serve(
         let wait = v2.then(|| {
             Instant::now() + Duration::from_millis(deadline.saturating_sub(now()).min(3000))
         });
-        let permit = match credits.acquire(f.epoch, 8, wait) {
+        let permit = match credits.acquire(f.epoch, bytes.max(8), wait) {
             Ok(p) => p,
             Err(Error::Stale) => {
                 reply(&mut io, &f, Kind::Stale)?;
