@@ -102,3 +102,11 @@ On the authenticated counter connection, send an ATTO v2 offer for schema 1 befo
 Send eight bytes inline or send an empty reservation and await Admitted. Follow a grant on the same session with exactly the same fields and deadline and either an eight-byte delta or a cancellation. Cancellation closes the session without proposing. Full includes expired requests. Stale requires route discovery. Only Processed confirms application. After an uncertain outcome, retry the identical ID and delta. A deadline cannot roll back a proposal. Credits bound local reservations and pending confirmations, not durable log size.
 
 Use CounterProxy::with_credits to enable v2. The proxy keeps the same absolute deadline and delivery identity across rediscovery. The default constructor retains v1. Synchronize host clocks for absolute deadlines. Unclaimed explicit grants expire at the earlier of the request deadline and three seconds after admission. The consensus tick reclaims idle grants even while a client is blocked in a socket read. A granted slot is local to that connection and cannot migrate to a new leader.
+
+## Counter checkpoints and delivery retention
+
+Stop all old writers before upgrading the five voters together. Back up every database first. Old 16-byte entries replay in their original order. After the first tagged command the new log format requires upgraded readers and writers. Rolling downgrades are unsupported.
+
+Sender 2 must allocate increasing nonzero delivery IDs across restarts. Keep at most 1024 IDs in flight or awaiting retry. The 1024 highest accepted IDs retain their values. Eviction permanently retires every ID through the largest evicted ID, including gaps. An older operation cannot execute again or recover an acknowledgement. An uncertain result outside the retry window needs reconciliation.
+
+Each voter checkpoints every 64 applied entries after activation. One transaction replaces the image and removes the committed prefix. The image includes the index, total, retirement watermark, sorted retained IDs and deltas, plus CRC32 for accidental corruption. Snapshot transfer uses authenticated voter links. Only a matching committed command can acknowledge a client. The transport receipt only reports delivery to the peer queue.

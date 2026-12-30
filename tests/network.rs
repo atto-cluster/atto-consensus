@@ -293,7 +293,16 @@ fn quorum_restart() {
     old.incarnation = second as u64 + 1;
     old.write(&mut v1).unwrap();
     assert_eq!(Frame::read(&mut v1).unwrap().kind, Kind::Processed);
+    // Keep the previous leader offline across two automatic checkpoints.
+    for id in 5..=140 {
+        proxy.increment(id, 0, Duration::from_secs(15)).unwrap();
+    }
+    let committed = status(second).unwrap()[2];
     nodes[first] = launch(first);
+    wait("checkpoint and suffix on previous leader", || {
+        status(first).filter(|s| s[2] >= committed && s[3] == 30)
+    });
+    println!("previous leader recovered through checkpoint and suffix at {committed}");
     all(30);
     println!(
         "leader {} -> {}, term {t} -> {t2}, all five recovered 30",
