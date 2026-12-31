@@ -58,8 +58,10 @@ impl Voter {
             return Err("invalid voter".into());
         }
         let db = Connection::open(path)?;
+        // A vote must survive power loss. On macOS an ordinary fsync can leave it in
+        // the drive cache; fullfsync flushes that too. Other systems ignore it.
         db.execute_batch(
-            "PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;
+            "PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
  CREATE TABLE IF NOT EXISTS routing(k INTEGER PRIMARY KEY CHECK(k=1),layout TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS local(id INTEGER PRIMARY KEY,hard BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),body BLOB NOT NULL);
@@ -306,4 +308,14 @@ fn split_store_rejects_rebinding_and_mode_changes() {
     drop(Voter::open_split(1, &file, None, 0, &pins).unwrap());
     pins[22] = pins[0].clone();
     assert!(Voter::open_split(1, &file, None, 0, &pins).is_err());
+}
+
+#[test]
+fn a_voter_asks_for_a_full_disk_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let voter = Voter::open(1, &dir.path().join("1")).unwrap();
+    for (pragma, want) in [("synchronous", 2), ("fullfsync", 1)] {
+        let value: i64 = voter.db.pragma_query_value(None, pragma, |r| r.get(0)).unwrap();
+        assert_eq!(value, want, "{pragma}");
+    }
 }
