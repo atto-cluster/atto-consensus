@@ -5,6 +5,9 @@ use atto_consensus::client::{ActorProxy, PairedProxy};
 use atto_transport::{connect, proxy::{ActorPool, Identity}};
 use std::{fs, io::{Read, Write}, net::{SocketAddr, TcpListener}, path::Path, time::Duration};
 
+/// Containers and their addresses have fixed names, so one test runs at a time.
+static NODES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Group {
     peers: [SocketAddr; 5],
     ca: Vec<u8>,
@@ -127,6 +130,7 @@ impl Group {
 
 #[test]
 fn paired_groups_move_and_recover_independently() {
+    let _turn = NODES.lock().unwrap_or_else(|failed| failed.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let mut held = vec![];
     let a = Group::new(dir.path(), 0, &mut held);
@@ -409,6 +413,7 @@ fn disjoint_groups() {
 
 #[test]
 fn a_transfer_lands_on_its_target_after_links_went_idle() {
+    let _turn = NODES.lock().unwrap_or_else(|failed| failed.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let mut held = vec![];
     let a = Group::new(dir.path(), 0, &mut held);
