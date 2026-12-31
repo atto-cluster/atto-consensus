@@ -60,8 +60,12 @@ impl Voter {
         let db = Connection::open(path)?;
         // A vote must survive power loss. On macOS an ordinary fsync can leave it in
         // the drive cache; fullfsync flushes that too. Other systems ignore it.
+        // With a write-ahead log, a commit takes one sync instead of several.
+        db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA fullfsync=ON;")?;
+        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        if mode != "wal" { return Err("this filesystem cannot hold a voter".into()); }
         db.execute_batch(
-            "PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
+            "PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS routing(k INTEGER PRIMARY KEY CHECK(k=1),layout TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS local(id INTEGER PRIMARY KEY,hard BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),body BLOB NOT NULL);
@@ -208,6 +212,16 @@ impl Voter {
         self.node.propose(vec![], data)?;
         Ok(())
     }
+    /// Let writes wait for the next sync, or not. Only a commit index may wait:
+    /// after a power loss the voter has an older one and learns it again from
+    /// the leader. Later synced writes also save the ones that waited.
+    fn lazy(&self, yes: bool) -> Result<()> {
+        Ok(self.db.execute_batch(if yes {
+            "PRAGMA synchronous=NORMAL;"
+        } else {
+            "PRAGMA synchronous=FULL;"
+        })?)
+    }
     /// Flush before releasing any network messages. On error discard this instance.
     pub fn flush(&mut self) -> Result<Vec<Message>> {
         if self.failed {
@@ -219,6 +233,9 @@ impl Voter {
             let mut ready = self.node.ready();
             let installing = !ready.snapshot().is_empty();
             let storage = self.node.raft.raft_log.store.clone();
+            // False only if nothing but the commit index changed.
+            let wait = !ready.must_sync();
+            if wait { self.lazy(true)?; }
             let tx = self.db.transaction()?;
             if installing {
                 let snap = ready.snapshot();
@@ -242,6 +259,7 @@ impl Voter {
                 tx.execute("UPDATE local SET hard=?", [h.write_to_bytes()?])?;
             }
             tx.commit()?;
+            if wait { self.lazy(false)?; }
             {
                 let mut core = storage.log.wl();
                 if installing {
@@ -260,8 +278,10 @@ impl Voter {
                 let mut core = storage.log.wl();
                 let mut hs = core.hard_state().clone();
                 hs.commit = commit;
+                self.lazy(true)?;
                 self.db
                     .execute("UPDATE local SET hard=?", [hs.write_to_bytes()?])?;
+                self.lazy(false)?;
                 core.set_hardstate(hs);
             }
             out.extend(light.take_messages());
@@ -310,12 +330,69 @@ fn split_store_rejects_rebinding_and_mode_changes() {
     assert!(Voter::open_split(1, &file, None, 0, &pins).is_err());
 }
 
+#[cfg(test)]
+fn settings(voter: &Voter) -> (String, i64, i64) {
+    let number = |name| voter.db.pragma_query_value(None, name, |r| r.get(0)).unwrap();
+    let mode = voter.db.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+    (mode, number("synchronous"), number("fullfsync"))
+}
+
 #[test]
 fn a_voter_asks_for_a_full_disk_flush() {
     let dir = tempfile::tempdir().unwrap();
-    let voter = Voter::open(1, &dir.path().join("1")).unwrap();
-    for (pragma, want) in [("synchronous", 2), ("fullfsync", 1)] {
-        let value: i64 = voter.db.pragma_query_value(None, pragma, |r| r.get(0)).unwrap();
-        assert_eq!(value, want, "{pragma}");
+    let file = dir.path().join("1");
+    // Files from before the write-ahead log are converted.
+    rusqlite::Connection::open(&file).unwrap()
+        .execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE old(x);").unwrap();
+    let voter = Voter::open(1, &file).unwrap();
+    assert_eq!(settings(&voter), ("wal".into(), 2, 1));
+}
+
+/// Votes and entries are synced, so only the commit index can be older after
+/// a power loss. The group must then agree on the same log and go on.
+#[test]
+fn a_commit_index_lost_with_the_power_is_learned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |id: u64| Voter::open(id, &dir.path().join(id.to_string())).unwrap();
+    let mut voters: Vec<_> = (1..=5).map(open).collect();
+    fn settle(voters: &mut [Voter]) {
+        loop {
+            let sent: Vec<_> = voters.iter_mut().flat_map(|v| v.flush().unwrap()).collect();
+            for v in voters.iter() { assert_eq!(settings(v), ("wal".into(), 2, 1)); }
+            if sent.is_empty() { return; }
+            for m in sent { let _ = voters[m.to as usize - 1].step(m.from, m); }
+        }
+    }
+    voters[0].campaign().unwrap();
+    settle(&mut voters);
+    for n in 1..=9 {
+        voters[0].propose(vec![n]).unwrap();
+        settle(&mut voters);
+    }
+    voters.iter_mut().for_each(Voter::tick);
+    settle(&mut voters);
+    let whole = voters[0].committed(0).unwrap();
+    assert_eq!(whole.len(), 10);
+    drop(voters);
+    for id in 1..=5 {
+        let db = rusqlite::Connection::open(dir.path().join(id.to_string())).unwrap();
+        let hard: Vec<u8> = db.query_row("SELECT hard FROM local", [], |r| r.get(0)).unwrap();
+        let mut hard = HardState::parse_from_bytes(&hard).unwrap();
+        assert_eq!(hard.commit, 10);
+        hard.commit = id - 1;
+        db.execute("UPDATE local SET hard=?", [hard.write_to_bytes().unwrap()]).unwrap();
+    }
+    let mut voters: Vec<_> = (1..=5).map(open).collect();
+    assert_eq!(voters[0].committed(0).unwrap().len(), 0);
+    voters[4].campaign().unwrap();
+    settle(&mut voters);
+    voters[4].propose(vec![77]).unwrap();
+    settle(&mut voters);
+    voters.iter_mut().for_each(Voter::tick);
+    settle(&mut voters);
+    for v in &voters {
+        let log = v.committed(0).unwrap();
+        assert_eq!(log[..10], whole);
+        assert_eq!(log.last().unwrap(), &(12, vec![77]));
     }
 }
