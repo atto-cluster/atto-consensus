@@ -120,31 +120,37 @@ fn link(to: u64, seed: atto_discovery::seeds::Seed, ca: Vec<u8>, cert: Vec<u8>, 
     let signal = down.clone();
     thread::spawn(move || {
         let mut session = None;
+        let open = || seed.select(|addr| connect(
+            addr,
+            format!("voter-{to}.test"),
+            ca.clone(),
+            cert.clone(),
+            key.clone(),
+        )
+        .ok()
+        .filter(|s| {
+            s.conn
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .is_some_and(|leaf| leaf.as_ref() == pin.as_slice())
+        }));
         for (packet, transferring) in rx {
-            if session.is_none() {
-                session = seed.select(|addr| connect(
-                    addr,
-                    format!("voter-{to}.test"),
-                    ca.clone(),
-                    cert.clone(),
-                    key.clone(),
-                )
-                .ok()
-                .filter(|s| {
-                    s.conn
-                        .peer_certificates()
-                        .and_then(|c| c.first())
-                        .is_some_and(|leaf| leaf.as_ref() == pin.as_slice())
-                }));
-            }
-            let success = session
-                .as_mut()
-                .is_some_and(|s| exchange(s, &packet).is_ok());
+            let reused = session.is_some();
+            let mut send = || {
+                if session.is_none() { session = open(); }
+                let sent = session.as_mut().is_some_and(|s| exchange(s, &packet).is_ok());
+                if !sent { session = None; }
+                sent
+            };
+            // The peer closes a silent connection, which shows only when it is
+            // used again. Without another try, that loses the votes of a node
+            // that has not sent anything for a while. Raft accepts duplicates.
+            // It repeats a failed snapshot by itself.
+            let success = send() || (reused && !transferring && send());
             if transferring {
                 completion.store(if success { 1 } else { 2 }, Ordering::Release);
             }
             if !success {
-                session = None;
                 signal.store(true, Ordering::Release);
                 thread::sleep(TICK);
             }

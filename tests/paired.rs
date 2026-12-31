@@ -406,3 +406,33 @@ fn disjoint_groups() {
     agree(&target, 3, 47);
     println!("disjoint groups: 10 voters, two transferred keys, source offline, cold destination and fresh Proxy");
 }
+
+#[test]
+fn a_transfer_lands_on_its_target_after_links_went_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut held = vec![];
+    let a = Group::new(dir.path(), 0, &mut held);
+    let _b = Group::new(dir.path(), 1, &mut held);
+    drop(held);
+    let _nodes: Vec<_> = (0..5).map(|i| start(&dir.path().join(i.to_string()), i+1, a.peers[i], true)).collect();
+    let mut proxy = a.proxy();
+    let budget = Duration::from_secs(25);
+    let mut seq = 1;
+    let mut owner = proxy.send(6, seq, 1, budget).unwrap();
+    // Every node leads once, so that each one has a connection to each other one.
+    // Followers do not talk to each other afterwards, and a node closes a
+    // connection that was silent for five seconds.
+    for round in 0..2 {
+        if round == 1 { std::thread::sleep(Duration::from_secs(7)); }
+        for _ in 0..5 {
+            let target = owner.0 % 5 + 1;
+            wait("the target has everything", || a.status(target as usize - 1)
+                .is_some_and(|s| s[6] == seq).then_some(()));
+            assert!(a.transfer(owner.0, owner.1, target));
+            seq += 1;
+            let next = proxy.send(6, seq, 1, budget).unwrap();
+            if round == 1 { assert_eq!(next, (target, owner.1 + 1), "transfer from {owner:?}"); }
+            owner = next;
+        }
+    }
+}
