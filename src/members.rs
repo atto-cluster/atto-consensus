@@ -18,6 +18,9 @@ pub const MAX_VOTERS: usize = 7;
 /// Tag of a store whose log holds a change. Programs that do not know about
 /// them refuse to open it, instead of counting votes in the wrong group.
 pub(crate) const LAYOUT: &str = "members:1";
+/// Calls of `steer` until a silent member no longer holds up the end of a change.
+/// At one call per tick this is longer than Raft needs to hear from a live one.
+const SILENT: u32 = 25;
 /// A learner this close to the commit index is ready to vote.
 const CLOSE: u64 = 64;
 
@@ -106,8 +109,12 @@ impl Voter {
     }
 
     /// As the leader, take the next step toward a group of exactly `wanted`.
-    /// True means that it is complete. Call it again and again, from any leader,
-    /// until then. `wanted` may change in between.
+    /// Call it once per tick, from any leader. `wanted` may change in between.
+    ///
+    /// True means that the change is complete: all members know it, except those
+    /// that have been silent for long. Keep the removed ones running until then. A
+    /// member that does not know it still asks the old group for votes, and
+    /// if only such members were left, they could never elect a leader.
     ///
     /// A step is a proposal like any other, so `flush` and take any checkpoint
     /// before this, not after it. It never starts a step that leaves the group
@@ -150,7 +157,7 @@ impl Voter {
             return self.propose_change(next);
         }
         if now.voters == *wanted {
-            return Ok(true);
+            return Ok(self.settled());
         }
         let ready: BTreeSet<u64> = wanted.iter().copied().filter(|id| self.close(*id)).collect();
         if joining.iter().any(|id| !ready.contains(id)) || ready.len() <= wanted.len() / 2 {
@@ -167,8 +174,22 @@ impl Voter {
     }
 
     fn propose_change(&mut self, next: ConfChangeV2) -> Result<bool> {
+        self.silent = 0;
         self.node.propose_conf_change(vec![], next)?;
         Ok(false)
+    }
+
+    fn settled(&mut self) -> bool {
+        let raft = &self.node.raft;
+        let (mut all, mut heard) = (true, false);
+        for (id, member) in raft.prs().iter() {
+            if *id != raft.id && member.committed_index < raft.pending_conf_index {
+                all = false;
+                heard |= member.recent_active;
+            }
+        }
+        self.silent = if heard { 0 } else { self.silent.saturating_add(1) };
+        all || self.silent > SILENT
     }
 
     /// Whether this leader heard from a member a moment ago and it has almost
@@ -185,7 +206,8 @@ impl Voter {
     /// Changes take effect when they commit. After a restart Raft delivers
     /// those after the checkpoint again.
     pub(crate) fn apply_changes(&mut self, committed: &[Entry]) -> Result<()> {
-        for entry in committed.iter().filter(|e| is_change(e)) {
+        let changes = || committed.iter().filter(|e| is_change(e));
+        for entry in changes() {
             // This library only ever proposes the second form.
             if self.fixed || entry.get_entry_type() != EntryType::EntryConfChangeV2 {
                 return Err("unsupported membership change".into());
@@ -202,6 +224,18 @@ impl Voter {
             if raft.state == StateRole::Leader && !raft.prs().conf().voters().contains(raft.id) {
                 let term = self.term();
                 self.node.raft.become_follower(term, 0);
+            }
+        }
+        // The commit index usually waits for a later sync. This one may not: a
+        // group that lost the power and the removed voters could not learn it
+        // again. The messages that tell others about it leave after this.
+        if changes().next().is_some() {
+            let (busy, written, copied): (i64, i64, i64) =
+                self.db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            if busy != 0 || written != copied {
+                return Err("cannot sync a change of members".into());
             }
         }
         Ok(())

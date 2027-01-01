@@ -221,6 +221,63 @@ fn a_dead_voter_is_replaced_and_the_new_one_counts() {
 }
 
 #[test]
+fn once_a_change_is_complete_any_two_can_fail_at_once() {
+    for (first, second) in [(1, 2), (1, 4), (2, 5), (4, 5), (1, 6), (5, 6)] {
+        let mut g = Group::new();
+        g.write(3);
+        g.stop(3);
+        g.replace(3, 6);
+        g.start(6);
+        let wanted = g.wanted.clone();
+        // Look after every single message, not only when all have arrived.
+        'done: loop {
+            g.tick(false);
+            for _ in 0..20 {
+                if let Some(node) = g.nodes.values_mut().find(|n| n.voter.leader()) {
+                    if node.voter.steer(&wanted).unwrap() {
+                        break 'done;
+                    }
+                }
+                for id in 1..=6 {
+                    g.settle(id);
+                }
+                if !g.net.is_empty() {
+                    let message = g.net.remove(0);
+                    g.deliver(message);
+                }
+            }
+        }
+        g.net.clear();
+        g.stop(first);
+        g.stop(second);
+        g.write(3);
+    }
+}
+
+#[test]
+fn a_silent_member_does_not_hold_up_a_change_for_ever() {
+    let mut g = Group::new();
+    g.write(3);
+    g.stop(3);
+    g.stop(4);
+    g.replace(3, 6);
+    g.start(6);
+    let wanted = g.wanted.clone();
+    let mut rounds = 0;
+    loop {
+        g.round(false);
+        let leader = g.nodes.values_mut().find(|n| n.voter.leader());
+        if leader.is_some_and(|n| n.voter.steer(&wanted).unwrap()) {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 300, "never complete");
+    }
+    g.start(4);
+    g.until("complete", true, Group::complete);
+}
+
+#[test]
 fn a_new_voter_gets_a_checkpoint_that_names_it() {
     let mut g = Group::new();
     g.compact = true;

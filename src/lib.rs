@@ -24,6 +24,8 @@ pub struct Voter {
     failed: bool,
     /// The group is voters 1 to 5 for good.
     fixed: bool,
+    /// See `steer`.
+    silent: u32,
 }
 impl Voter {
     pub fn open(id: u64, path: &Path) -> Result<Self> {
@@ -157,6 +159,7 @@ impl Voter {
             validator,
             failed: false,
             fixed,
+            silent: 0,
         })
     }
     pub fn term(&self) -> u64 {
