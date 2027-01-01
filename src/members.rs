@@ -183,7 +183,7 @@ impl Voter {
     }
 
     fn propose_change(&mut self, next: ConfChangeV2) -> Result<bool> {
-        self.silent = 0;
+        self.silent = (self.term(), 0);
         self.node.propose_conf_change(vec![], next)?;
         Ok(false)
     }
@@ -197,8 +197,12 @@ impl Voter {
                 heard |= member.recent_active;
             }
         }
-        self.silent = if heard { 0 } else { self.silent.saturating_add(1) };
-        all || self.silent > SILENT
+        // What this voter counted when it led before says nothing about now.
+        let now = self.term();
+        let (term, calls) = self.silent;
+        let calls = if heard || all || term != now { 0 } else { calls + 1 };
+        self.silent = (now, calls);
+        all || calls > SILENT
     }
 
     /// Whether this leader heard from a member a moment ago and it has almost

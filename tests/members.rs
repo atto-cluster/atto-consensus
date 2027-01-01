@@ -260,6 +260,45 @@ fn once_a_change_is_complete_any_two_can_fail_at_once() {
 }
 
 #[test]
+fn a_leader_that_led_before_still_waits_for_the_members() {
+    let mut g = Group::new();
+    g.write(3);
+    let first = g.leader().unwrap();
+    let mut rest = (1..=5).filter(|id| *id != first);
+    let [other, gone, late] = std::array::from_fn(|_| rest.next().unwrap());
+    g.stop(gone);
+    // It counts many calls in which no member that lacks a change is heard.
+    for _ in 0..60 {
+        g.round(true);
+    }
+    let lead = |g: &mut Group, from: u64, to: u64| {
+        let voter = &mut g.nodes.get_mut(&from).unwrap().voter;
+        assert!(voter.transfer(voter.term(), to));
+        g.until("the other leads", false, |g| g.leader() == Some(to));
+    };
+    // Another leader makes the whole change, and one member misses the last step.
+    lead(&mut g, first, other);
+    g.replace(gone, 6);
+    g.start(6);
+    g.until_joint();
+    g.cut.insert(late);
+    g.until("the last step", true, |g| g.nodes[&first].voter.members().outgoing.is_empty());
+    lead(&mut g, other, first);
+    g.cut.clear();
+    let wanted = g.wanted.clone();
+    for _ in 0..200 {
+        let steered = g.nodes.get_mut(&first).unwrap().voter.steer(&wanted);
+        if steered.unwrap() {
+            let members = g.nodes[&late].voter.members();
+            assert!(members.outgoing.is_empty(), "{late} does not know: {members:?}");
+            return;
+        }
+        g.round(false);
+    }
+    panic!("never complete");
+}
+
+#[test]
 fn a_silent_member_does_not_hold_up_a_change_for_ever() {
     let mut g = Group::new();
     g.write(3);
