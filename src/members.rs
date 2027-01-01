@@ -20,6 +20,7 @@ pub const MAX_VOTERS: usize = 7;
 pub(crate) const LAYOUT: &str = "members:1";
 /// Calls of `steer` until a silent member no longer holds up the end of a change.
 /// At one call per tick this is longer than Raft needs to hear from a live one.
+/// Also the ticks until a leader no longer keeps its log for a silent member.
 const SILENT: u32 = 25;
 /// A learner this close to the commit index is ready to vote.
 const CLOSE: u64 = 64;
@@ -203,6 +204,34 @@ impl Voter {
         let calls = if heard || all || term != now { 0 } else { calls + 1 };
         self.silent = (now, calls);
         all || calls > SILENT
+    }
+
+    /// Whether a member that answers still needs this leader's log. A checkpoint
+    /// drops the log. If members only ever get the next checkpoint, and it takes
+    /// longer to use one than to write the next, they never catch up. So wait with
+    /// it while this is true, but not for ever: the log is also in memory.
+    pub fn catching_up(&self) -> bool {
+        let raft = &self.node.raft;
+        let checkpoint = self.checkpoint_index();
+        self.leader()
+            && raft.prs().iter().any(|(id, member)| {
+                let behind = member.matched < checkpoint || member.matched + CLOSE < raft.raft_log.committed;
+                let heard = self.heard.get(id).is_some_and(|at| at + u64::from(SILENT) >= self.ticks);
+                *id != raft.id && heard && behind
+            })
+    }
+
+    /// Call it before each tick. Raft forgets who answered once per election
+    /// timeout, and for a moment all members look silent.
+    pub(crate) fn listen(&mut self) {
+        self.ticks += 1;
+        if self.leader() {
+            let active = self.node.raft.prs().iter().filter(|(_, member)| member.recent_active);
+            let active: Vec<u64> = active.map(|(id, _)| *id).collect();
+            self.heard.extend(active.into_iter().map(|id| (id, self.ticks)));
+        } else {
+            self.heard.clear();
+        }
     }
 
     /// Whether this leader heard from a member a moment ago and it has almost
