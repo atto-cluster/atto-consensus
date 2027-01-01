@@ -299,6 +299,40 @@ fn a_leader_that_led_before_still_waits_for_the_members() {
 }
 
 #[test]
+fn a_leader_knows_if_a_member_that_answers_needs_its_log() {
+    let mut g = Group::new();
+    g.write(3);
+    let leader = g.leader().unwrap();
+    let late = (1..=5).find(|id| *id != leader).unwrap();
+    g.round(false);
+    assert!(!g.nodes[&leader].voter.catching_up());
+    // It does not wait for one that is away.
+    g.cut.insert(late);
+    g.write(100);
+    assert!(!g.nodes[&leader].voter.catching_up());
+    g.cut.clear();
+    g.until("the late one has everything", false, |g| g.nodes[&late].applied == g.nodes[&leader].applied);
+    // This one answers, but never gets the entries.
+    g.cut.insert(late);
+    g.write(100);
+    g.cut.clear();
+    for n in 0..200 {
+        g.tick(false);
+        // Before anyone answers. This is where a checkpoint would be taken.
+        assert!(n < 5 || g.nodes[&leader].voter.catching_up(), "tick {n}");
+        while let Some(message) = g.net.pop() {
+            if message.to != late || message.entries.is_empty() {
+                g.deliver(message);
+            }
+        }
+    }
+    g.until("the late one has everything", false, |g| g.nodes[&late].applied == g.nodes[&leader].applied);
+    g.round(false);
+    assert!(!g.nodes[&leader].voter.catching_up());
+    assert!(!g.nodes[&late].voter.catching_up(), "only a leader knows");
+}
+
+#[test]
 fn a_silent_member_does_not_hold_up_a_change_for_ever() {
     let mut g = Group::new();
     g.write(3);

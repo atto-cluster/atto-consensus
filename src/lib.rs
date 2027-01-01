@@ -27,6 +27,9 @@ pub struct Voter {
     /// A term, and the calls of `steer` in it since a member that lacks the last
     /// change was heard.
     silent: (u64, u32),
+    ticks: u64,
+    /// The tick when this leader last knew that a member answers.
+    heard: std::collections::BTreeMap<u64, u64>,
 }
 impl Voter {
     pub fn open(id: u64, path: &Path) -> Result<Self> {
@@ -161,6 +164,8 @@ impl Voter {
             failed: false,
             fixed,
             silent: (0, 0),
+            ticks: 0,
+            heard: Default::default(),
         })
     }
     pub fn term(&self) -> u64 {
@@ -177,6 +182,7 @@ impl Voter {
         self.node.report_unreachable(peer);
     }
     pub fn tick(&mut self) {
+        self.listen();
         self.node.tick();
     }
     pub fn leader(&self) -> bool {
