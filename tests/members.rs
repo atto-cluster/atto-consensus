@@ -121,7 +121,8 @@ impl Group {
         let snapshot = message.has_snapshot();
         let mut stored = false;
         if let (true, Some(node)) = (arrives, self.nodes.get_mut(&to)) {
-            stored = node.voter.step(from, message).is_ok();
+            node.voter.step(from, message).unwrap();
+            stored = true;
             self.settle(to);
         }
         if let Some(node) = self.nodes.get_mut(&from) {

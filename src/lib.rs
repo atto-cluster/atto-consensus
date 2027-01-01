@@ -211,8 +211,11 @@ impl Voter {
                 return Err("snapshot term ahead of leader".into());
             }
         }
-        self.node.step(msg)?;
-        Ok(())
+        match self.node.step(msg) {
+            // A late answer from a member that has left.
+            Err(raft::Error::StepPeerNotFound) if !self.fixed => Ok(()),
+            result => Ok(result?),
+        }
     }
     pub fn propose(&mut self, data: Vec<u8>) -> Result<()> {
         if !self.leader() || data.is_empty() || data.len() > 4096 {

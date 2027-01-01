@@ -109,8 +109,9 @@ impl Voter {
     /// True means that it is complete. Call it again and again, from any leader,
     /// until then. `wanted` may change in between.
     ///
-    /// It never starts a step that leaves the group without a majority that is
-    /// there and up to date.
+    /// A step is a proposal like any other, so `flush` and take any checkpoint
+    /// before this, not after it. It never starts a step that leaves the group
+    /// without a majority that is there and up to date.
     pub fn steer(&mut self, wanted: &BTreeSet<u64>) -> Result<bool> {
         if self.fixed || wanted.contains(&0) || !(3..=MAX_VOTERS).contains(&wanted.len()) {
             return Err("unsupported membership".into());
