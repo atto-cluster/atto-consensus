@@ -94,6 +94,39 @@ impl Voter {
         Self::open_bound(id, path, validator, None, None, false)
     }
 
+    /// Create the store of a first voter of a group that continues from `image`,
+    /// for example after a backup was restored. Use `open_members` next.
+    ///
+    /// Do this for all of voters 1 to 5, with equal arguments, before any of them
+    /// starts. One with an empty store would vote as if nothing had happened.
+    /// `index` and `term` must be higher than any that the old group has reached.
+    /// Then its voters, if one comes back, can neither lead this group nor
+    /// bring old entries into it.
+    ///
+    /// A file that exists is refused and left alone. After any other error,
+    /// delete the file.
+    pub fn begin(id: u64, path: &Path, validator: Validator, index: u64, term: u64,
+                 image: Vec<u8>) -> Result<()> {
+        if !FIRST.contains(&id) || term > i64::MAX as u64 {
+            return Err("invalid voter or term".into());
+        }
+        let mut snap = Snapshot::default();
+        snap.data = image.into();
+        let about = snap.mut_metadata();
+        (about.index, about.term) = (index, term);
+        *about.mut_conf_state() = ConfState::from((FIRST.to_vec(), vec![]));
+        checkpoint::validate(&snap, Some(validator), true)?;
+        // Never on top of votes that were given.
+        std::fs::File::options().write(true).create_new(true).open(path)?;
+        let mut voter = Self::open_members(id, path, Some(validator))?;
+        let hard = HardState { term, commit: index, ..Default::default() };
+        let tx = voter.db.transaction()?;
+        checkpoint::persist(&tx, &snap)?;
+        tx.execute("UPDATE local SET hard=?", [hard.write_to_bytes()?])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The group as of the last change that this voter has applied.
     pub fn members(&self) -> Members {
         Members::of(&self.node.raft.prs().conf().to_conf_state())

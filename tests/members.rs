@@ -667,3 +667,95 @@ fn groups_change_while_everything_fails() {
         println!("seed {seed}: {asked} changes asked, {done} made under fire, {entries} entries");
     }
 }
+
+/// Five stores that continue at the last state of the group, far ahead of it.
+fn begin_again(g: &mut Group) -> u64 {
+    const FAR: u64 = 1 << 44;
+    let sum = g.nodes.values().max_by_key(|n| n.applied).unwrap().sum;
+    (1..=5).for_each(|id| g.stop(id));
+    for id in 1..=5 {
+        let old = g.path(id).with_extension("old");
+        std::fs::create_dir(&old).unwrap();
+        for end in ["", "-wal", "-shm"] {
+            let name = format!("{id}{end}");
+            let _ = std::fs::rename(g.path(id).with_file_name(&name), old.join(name));
+        }
+        Voter::begin(id, &g.path(id), check, FAR, FAR, image(FAR, sum)).unwrap();
+    }
+    g.net.clear();
+    FAR
+}
+
+#[test]
+fn a_group_goes_on_from_a_checkpoint_that_it_is_given() {
+    let mut g = Group::new();
+    g.write(40);
+    let far = begin_again(&mut g);
+    (1..=5).for_each(|id| g.start(id));
+    g.write(40);
+    assert!(g.leaders.keys().any(|term| *term > far));
+    // A restart finds the same state, and members can change as in any group.
+    g.stop(2);
+    g.start(2);
+    g.stop(3);
+    g.replace(3, 6);
+    g.start(6);
+    g.until("complete", true, Group::complete);
+    assert!(g.nodes.values().all(|n| n.applied > far + 40));
+}
+
+#[test]
+fn a_voter_of_the_old_group_cannot_lead_or_bring_anything_back() {
+    let mut g = Group::new();
+    g.write(3);
+    // It has entries and a term that no backup knows.
+    g.cut.extend([1, 2]);
+    g.write(30);
+    let far = begin_again(&mut g);
+    g.cut.clear();
+    // The operator starts two with their old stores.
+    for id in [4, 5] {
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(g.path(id).with_file_name(format!("{id}{end}")));
+        }
+        std::fs::rename(g.path(id).with_extension("old").join(id.to_string()), g.path(id)).unwrap();
+    }
+    for id in [4, 5] {
+        g.start(id);
+        let n = g.nodes.get_mut(&id).unwrap();
+        // They try first, and go on trying.
+        n.voter.campaign().unwrap();
+        g.settle(id);
+    }
+    (1..=3).for_each(|id| g.start(id));
+    for _ in 0..200 {
+        g.round(false);
+        assert!(g.leader().is_none_or(|id| g.nodes[&id].voter.term() > far));
+    }
+    g.write(5);
+    assert!(g.nodes[&g.leader().unwrap()].voter.term() > far);
+    assert!((1..=3).all(|id| g.nodes[&id].applied > far));
+}
+
+#[test]
+fn a_store_begins_only_once_and_only_with_a_good_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let begin = |id, index, term, image| {
+        let path = dir.path().join("v");
+        Voter::begin(id, &path, check, index, term, image).map(|()| path)
+    };
+    assert!(begin(6, 9, 9, image(9, 1)).is_err());
+    assert!(begin(0, 9, 9, image(9, 1)).is_err());
+    assert!(begin(1, 0, 9, image(0, 1)).is_err());
+    assert!(begin(1, 9, 0, image(9, 1)).is_err());
+    assert!(begin(1, 9, u64::MAX, image(9, 1)).is_err());
+    assert!(begin(1, 9, 9, image(8, 1)).is_err());
+    assert!(!dir.path().join("v").exists());
+    let path = begin(1, 9, 9, image(9, 1)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(begin(1, 20, 20, image(20, 1)).is_err());
+    assert!(before == std::fs::read(&path).unwrap());
+    let voter = Voter::open_members(1, &path, Some(check)).unwrap();
+    assert_eq!((voter.term(), voter.last_index()), (9, 9));
+    assert_eq!(voter.checkpoint_data().unwrap(), (9, image(9, 1)));
+}
