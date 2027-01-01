@@ -256,8 +256,12 @@ open one keep voters 1 to 5 for good, and so does `atto-quorum`.
   empty store. It has no say until the group has added it.
 - **Never use an ID for a second store**, also not after a disk was lost. The new
   store would not know how the old one voted. Add a voter with a new ID instead.
-- The leader calls `steer(wanted)` until it returns true. Another leader can go
-  on from any point, because every step is an entry in the log.
+- The leader calls `steer(wanted)` once per tick until it returns true. Another
+  leader can go on from any point, because every step is an entry in the log.
+- **Keep removed voters running until then.** A voter that has not heard of the
+  last step still asks the old group for votes.
+- A leader that must go hands over first, so a new voter only needs to know the
+  ones that stay.
 - A new voter gets the log first. It votes once it has caught up, and then all
   changes of voters happen in one step through a joint configuration.
 - Take a checkpoint when `checkpoint_outdated` is true. Otherwise a new voter that
@@ -266,7 +270,9 @@ open one keep voters 1 to 5 for good, and so does `atto-quorum`.
   refuse to open it. Update all voters before the first change.
 
 Groups can have 3 to 7 voters. `tests/members.rs` covers this with real stores and
-simulated messages. It does not simulate power losses or run several machines.
+simulated messages. Power losses during a change are tested in
+[atto-eventlog.rs](https://github.com/atto-open-infra/atto-eventlog.rs). Separate
+machines are not tested.
 
 ### Repeated moves on paired voters
 

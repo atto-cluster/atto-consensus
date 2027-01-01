@@ -147,6 +147,15 @@ impl Voter {
             // An empty change ends the joint configuration.
             return self.propose_change(next);
         }
+        // A new voter may only know those that stay, so one of them should lead
+        // before it has to catch up.
+        if !wanted.contains(&self.node.raft.id) {
+            let heir = now.voters.intersection(wanted).find(|id| self.close(**id));
+            if let Some(heir) = heir {
+                self.node.transfer_leader(*heir);
+                return Ok(false);
+            }
+        }
         let joining: Vec<u64> = wanted.difference(&now.voters).copied().collect();
         if let Some(id) = joining.iter().find(|id| !now.learners.contains(id)) {
             next.mut_changes().push(change(*id, ConfChangeType::AddLearnerNode));

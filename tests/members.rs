@@ -38,6 +38,8 @@ struct Group {
     nodes: BTreeMap<u64, Node>,
     net: Vec<Message>,
     cut: BTreeSet<u64>,
+    /// These two do not accept each other's connections.
+    strangers: Option<(u64, u64)>,
     /// What any node saw committed, and the state after it.
     log: BTreeMap<u64, (Vec<u8>, u64)>,
     leaders: BTreeMap<u64, u64>,
@@ -52,6 +54,7 @@ impl Group {
             nodes: BTreeMap::new(),
             net: vec![],
             cut: BTreeSet::new(),
+            strangers: None,
             log: BTreeMap::new(),
             leaders: BTreeMap::new(),
             wanted: (1..=5).collect(),
@@ -117,7 +120,9 @@ impl Group {
     }
     fn deliver(&mut self, message: Message) {
         let (from, to) = (message.from, message.to);
-        let arrives = !self.cut.contains(&from) && !self.cut.contains(&to);
+        let arrives = !self.cut.contains(&from)
+            && !self.cut.contains(&to)
+            && ![Some((from, to)), Some((to, from))].contains(&self.strangers);
         let snapshot = message.has_snapshot();
         let mut stored = false;
         if let (true, Some(node)) = (arrives, self.nodes.get_mut(&to)) {
@@ -312,6 +317,17 @@ fn a_leader_that_is_replaced_hands_over_first() {
         g.round(true);
     }
     assert_eq!(g.nodes[&g.leader().unwrap()].voter.term(), term);
+}
+
+#[test]
+fn a_new_voter_needs_to_know_only_those_that_stay() {
+    let mut g = Group::new();
+    g.write(10);
+    let old = g.leader().unwrap();
+    g.replace(old, 6);
+    g.strangers = Some((old, 6));
+    g.start(6);
+    g.until("complete", true, Group::complete);
 }
 
 #[test]
