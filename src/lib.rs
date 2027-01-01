@@ -1,6 +1,9 @@
-//! Fixed five-voter Raft group. One local database per voter. Transport must
-//! authenticate each source ID before step. Application checkpoints are opt-in.
+//! Raft group of five voters, fixed unless opened with `open_members`. One local
+//! database per voter. Transport must authenticate each source ID before step.
+//! Application checkpoints are opt-in.
 mod checkpoint;
+mod members;
+pub use members::{Members, MAX_VOTERS};
 use checkpoint::{Store, Validator};
 use raft::{Storage, prelude::Snapshot};
 use rusqlite::OptionalExtension;
@@ -19,6 +22,8 @@ pub struct Voter {
     validator: Option<Validator>,
     db: Connection,
     failed: bool,
+    /// The group is voters 1 to 5 for good.
+    fixed: bool,
 }
 impl Voter {
     pub fn open(id: u64, path: &Path) -> Result<Self> {
@@ -31,7 +36,7 @@ impl Voter {
     /// A paired store is permanently tagged. Do not reinterpret an existing
     /// single-group database as a shard, even if the voter number matches.
     pub fn open_scoped(id: u64, path: &Path, validator: Option<Validator>, group: Option<u16>) -> Result<Self> {
-        Self::open_bound(id, path, validator, group, None)
+        Self::open_bound(id, path, validator, group, None, true)
     }
 
     /// A split deployment binds its database to the ordered public credentials
@@ -48,13 +53,13 @@ impl Voter {
             binding.extend((p.len() as u32).to_be_bytes());
             binding.extend(p);
         }
-        Self::open_bound(id, path, validator, Some(group), Some(binding))
+        Self::open_bound(id, path, validator, Some(group), Some(binding), true)
     }
 
     fn open_bound(id: u64, path: &Path, validator: Option<Validator>, group: Option<u16>,
-                  binding: Option<Vec<u8>>) -> Result<Self> {
+                  binding: Option<Vec<u8>>, fixed: bool) -> Result<Self> {
         if group.is_some_and(|g| g > 1) { return Err("unknown group".into()); }
-        if !(1..=5).contains(&id) {
+        if !members::FIRST.contains(&id) && (fixed || !(1..=i64::MAX as u64).contains(&id)) {
             return Err("invalid voter".into());
         }
         let db = Connection::open(path)?;
@@ -78,12 +83,14 @@ impl Voter {
         };
         let layout: Option<String> = db.query_row("SELECT layout FROM routing WHERE k=1", [], |r| r.get(0)).optional()?;
         if let Some(saved) = layout {
-            if saved != required { return Err("wrong durable shard".into()); }
+            if saved != required && (fixed || saved != members::LAYOUT) { return Err("wrong durable shard".into()); }
         } else {
             let occupied: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local)", [], |r| r.get(0))?;
             if occupied && group.is_some() { return Err("explicit migration required".into()); }
             let tx = db.unchecked_transaction()?;
-            tx.execute("INSERT INTO routing VALUES(1,?)", [required])?;
+            let first = members::FIRST.contains(&id);
+            let layout = if first { required.as_str() } else { members::LAYOUT };
+            tx.execute("INSERT INTO routing VALUES(1,?)", [layout])?;
             if let Some(bytes) = &binding {
                 tx.execute_batch("CREATE TABLE split_identity(k INTEGER PRIMARY KEY CHECK(k=1), pins BLOB NOT NULL);")?;
                 tx.execute("INSERT INTO split_identity VALUES(1,?)", [bytes])?;
@@ -104,11 +111,11 @@ impl Voter {
         let saved = db.query_row("SELECT body FROM checkpoint WHERE id=1", [], |r| r.get::<_, Vec<u8>>(0))
             .optional()?.map(|b| Snapshot::parse_from_bytes(&b)).transpose()?;
         let applied = saved.as_ref().map_or(0, |s| s.get_metadata().index);
-        let storage = MemStorage::new_with_conf_state((vec![1, 2, 3, 4, 5], vec![]));
+        let storage = MemStorage::new_with_conf_state((members::FIRST.to_vec(), vec![]));
         {
             let mut core = storage.wl();
             if let Some(s) = &saved {
-                checkpoint::validate(s, validator)?;
+                checkpoint::validate(s, validator, fixed)?;
                 if applied > state.commit || s.get_metadata().term > state.term {
                     return Err("checkpoint ahead of durable state".into());
                 }
@@ -149,6 +156,7 @@ impl Voter {
             db,
             validator,
             failed: false,
+            fixed,
         })
     }
     pub fn term(&self) -> u64 {
@@ -174,7 +182,7 @@ impl Voter {
     /// still win election and commit its own assignment.
     pub fn transfer(&mut self, epoch: u64, target: u64) -> bool {
         if !self.leader() || epoch != self.term() || target == self.node.raft.id
-            || !(1..=5).contains(&target) || self.node.raft.lead_transferee.is_some() {
+            || !self.node.raft.prs().conf().voters().contains(target) || self.node.raft.lead_transferee.is_some() {
             return false;
         }
         self.node.transfer_leader(target);
@@ -190,14 +198,15 @@ impl Voter {
         if self.failed
             || from != msg.from
             || from == self.node.raft.id
-            || !(1..=5).contains(&from)
+            || from == 0
+            || (self.fixed && !members::FIRST.contains(&from))
             || msg.to != self.node.raft.id
             || msg.has_snapshot() != (msg.get_msg_type() == raft::prelude::MessageType::MsgSnapshot)
         {
             return Err("invalid peer or unsupported snapshot".into());
         }
         if msg.has_snapshot() {
-            checkpoint::validate(msg.get_snapshot(), self.validator)?;
+            checkpoint::validate(msg.get_snapshot(), self.validator, self.fixed)?;
             if msg.get_snapshot().get_metadata().term > msg.term {
                 return Err("snapshot term ahead of leader".into());
             }
@@ -239,12 +248,18 @@ impl Voter {
             let tx = self.db.transaction()?;
             if installing {
                 let snap = ready.snapshot();
-                checkpoint::validate(snap, self.validator)?;
+                checkpoint::validate(snap, self.validator, self.fixed)?;
                 if !ready.hs().is_some_and(|hs| hs.commit >= snap.get_metadata().index) {
                     return Err("missing snapshot commit".into());
                 }
                 checkpoint::persist(&tx, snap)?;
                 tx.execute("DELETE FROM log", [])?;
+            }
+            let changed = ready.entries().iter().any(members::is_change)
+                || (installing && !members::valid(ready.snapshot().get_metadata().get_conf_state(), true));
+            if changed {
+                if self.fixed { return Err("unsupported membership change".into()); }
+                tx.execute("UPDATE routing SET layout=?", [members::LAYOUT])?;
             }
             if let Some(first) = ready.entries().first() {
                 tx.execute("DELETE FROM log WHERE idx>=?", [first.index])?;
@@ -273,6 +288,7 @@ impl Voter {
             }
             out.extend(ready.take_messages());
             out.extend(ready.take_persisted_messages());
+            self.apply_changes(&ready.take_committed_entries())?;
             let mut light = self.node.advance(ready);
             if let Some(commit) = light.commit_index() {
                 let mut core = storage.log.wl();
@@ -285,6 +301,7 @@ impl Voter {
                 core.set_hardstate(hs);
             }
             out.extend(light.take_messages());
+            self.apply_changes(&light.take_committed_entries())?;
             self.node.advance_apply();
         }
         self.failed = false;
@@ -306,7 +323,9 @@ impl Voter {
         let mut out = vec![];
         while let Some(r) = rows.next()? {
             let e = Entry::parse_from_bytes(&r.get::<_, Vec<u8>>(0)?)?;
-            out.push((e.index, e.data.to_vec()));
+            // A change of members is not a command.
+            let data = if members::is_change(&e) { vec![] } else { e.data.to_vec() };
+            out.push((e.index, data));
         }
         Ok(out)
     }

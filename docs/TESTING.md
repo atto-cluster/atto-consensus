@@ -42,4 +42,4 @@ here with the exact revision.
 
 README.md names: partition, crash recovery, stale owner rejection and
 quorum changes. Covered today by the quorum and fencing cases; quorum
-membership changes (reconfiguration) are tracked as an issue in this repo.
+membership changes (reconfiguration) are covered by tests/members.rs.

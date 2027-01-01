@@ -38,12 +38,11 @@ impl Storage for Store {
 
 pub type Validator = fn(u64, &[u8]) -> bool;
 
-pub(crate) fn validate(s: &Snapshot, check: Option<Validator>) -> Result<()> {
+pub(crate) fn validate(s: &Snapshot, check: Option<Validator>, fixed: bool) -> Result<()> {
     let m = s.get_metadata();
     let c = m.get_conf_state();
     if m.index == 0 || m.index >= i64::MAX as u64 || m.term == 0
-        || c.voters != [1, 2, 3, 4, 5] || !c.learners.is_empty()
-        || !c.voters_outgoing.is_empty() || !c.learners_next.is_empty() || c.auto_leave
+        || !members::valid(c, fixed)
         || s.data.is_empty() || s.data.len() > 65536
         || !check.is_some_and(|f| f(m.index, &s.data))
     {
@@ -80,7 +79,7 @@ impl Voter {
         }
         let mut snap = store.log.snapshot(index, 0)?;
         snap.data = image.into();
-        validate(&snap, self.validator)?;
+        validate(&snap, self.validator, self.fixed)?;
         let mut tail = Vec::new();
         {
             let mut stmt = self.db.prepare("SELECT body FROM log WHERE idx>? ORDER BY idx")?;
