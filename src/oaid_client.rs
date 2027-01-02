@@ -179,6 +179,11 @@ impl Proxy {
     pub fn rebalance(&mut self, samples:&[atto_registry::keyed_balance::Load<'_>],
         captured:u64, max_age:u64, min_gain:u64, in_flight:bool, deadline_ms:u64)
         ->Result<Option<Reply>,Failure> {
+        let domain=&self.sessions.cluster.domain;
+        if samples.len()>usize::from(domain.groups)*super::oaid::PER_HOME ||
+            samples.iter().any(|s|domain.home(s.actor.canonical()).is_none()) {
+            return Err(Failure::Invalid);
+        }
         let plan=atto_registry::keyed_balance::plan(self.group_count(),samples,captured,
             now(),max_age,min_gain,in_flight).map_err(|_|Failure::Invalid)?;
         let Some(plan)=plan else {return Ok(None)};

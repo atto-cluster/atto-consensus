@@ -63,7 +63,10 @@ pub fn spawn_voter(dir: &Path, id: usize, addr: SocketAddr, mode: Option<&str>) 
         container = Some(name);
         c
     } else {
-        Command::new(env!("CARGO_BIN_EXE_atto-quorum"))
+        let bin=option_env!("CARGO_BIN_EXE_atto-quorum").map(std::ffi::OsString::from)
+            .or_else(||std::env::var_os("ATTO_QUORUM_BIN"))
+            .expect("set ATTO_QUORUM_BIN for an external conformance harness");
+        Command::new(bin)
     };
     cmd.arg(id.to_string());
     if let Some(flag) = mode { cmd.arg(flag); }
