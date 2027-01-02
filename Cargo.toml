@@ -12,7 +12,7 @@ crc32fast = "1.4"
 # Transport's existing v1 Proxy exposes this revision in its return type.
 wire-legacy = { package = "atto-wire", git = "https://github.com/atto-cluster/atto-wire.git", rev = "aab6ab0dd1571da40d1ad1b95183947416786fa3" }
 atto-messaging = { git = "https://github.com/atto-cluster/atto-messaging.git", rev = "e63669b8b4f12e4e8b13d025b249219ff6333ba2" }
-atto-transport = { git = "https://github.com/atto-cluster/atto-transport.git", rev = "e8660949dd3fa9291525d0571c396d0879f10ff6" }
+atto-transport = { git = "https://github.com/atto-cluster/atto-transport.git", rev = "03ef2c26cbed982344feb0276271a13159e12d30" }
 atto-wire = { git = "https://github.com/atto-cluster/atto-wire.git", rev = "28f0783f0f97efb382ed46fd143a8f6f8358c1d5" }
 
 raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }

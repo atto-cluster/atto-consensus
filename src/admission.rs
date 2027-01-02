@@ -17,6 +17,11 @@ pub fn now() -> u64 {
 }
 
 fn reply(io: &mut impl Write, frame: &Frame, kind: Kind) -> io::Result<()> {
+    if frame.schema == 6 {
+        // Bind every receipt (including stale/full) to the submitted generation.
+        let generation = frame.payload.get(8..16).ok_or_else(invalid)?;
+        io.write_all(generation)?;
+    }
     let mut response = frame.clone();
     response.kind = kind;
     response.payload.clear();
@@ -55,7 +60,7 @@ pub fn serve(
         b'A' => {
             let offered = Offer::read(tag.as_slice().chain(&mut io))?;
             schema = offered.schema;
-            if !matches!(schema, 1 | 2 | 3 | 4 | 5) { return Err(invalid()); }
+            if !matches!(schema, 1 | 2 | 3 | 4 | 5 | 6) { return Err(invalid()); }
             let local = Offer { min: 2, max: 2, schema };
             local.negotiate(offered)?;
             local.write(&mut io)?;
@@ -64,7 +69,7 @@ pub fn serve(
         0 => false,
         _ => return Err(invalid()),
     };
-    if schema == 4 { return flights(group, id, io, tx, credits); }
+    if matches!(schema, 4 | 6) { return flights(group, id, schema, io, tx, credits); }
     let mut first = true;
     loop {
         let (mut f, deadline) = if v2 {
@@ -156,7 +161,7 @@ pub fn serve(
 // Read and validate the entire flight before submitting anything. At most
 // one outstanding command per actor, all charged to the shared credit pool.
 fn flights(
-    group: Option<u16>, id: u64, mut io: impl Read + Write,
+    group: Option<u16>, id: u64, schema: u64, mut io: impl Read + Write,
     tx: SyncSender<Event>, credits: Arc<Credits>,
 ) -> io::Result<()> {
     loop {
@@ -165,10 +170,15 @@ fn flights(
         if !(1..=16).contains(&count[0]) { return Err(invalid()); }
         let mut requests: Vec<Request> = Vec::new();
         for _ in 0..count[0] {
-            let r = Request::read(4, &mut io)?;
+            let r = Request::read(schema, &mut io)?;
             let f = &r.frame;
-            if r.cancel || f.sender != 2 || f.payload.len() != 8
-                || super::actors::schema(f.actor).is_none()
+            let valid = if schema == 6 {
+                super::counter::roaming(f.actor) && f.payload.len() == 16 &&
+                    f.payload[8..] != [0;8]
+            } else {
+                f.payload.len() == 8 && super::actors::schema(f.actor).is_some()
+            };
+            if r.cancel || f.sender != 2 || !valid
                 || requests.iter().any(|x| x.frame.actor == f.actor) {
                 return Err(invalid());
             }
@@ -176,8 +186,8 @@ fn flights(
         }
         let mut pending = Vec::new();
         for r in requests {
-            let mut f = r.frame;
-            if f.incarnation != id || (!super::counter::movable(f.actor) && group.is_some() &&
+            let f = r.frame;
+            if f.incarnation != id || (schema == 4 && !super::counter::movable(f.actor) && group.is_some() &&
                 atto_registry::layout::Layout::paired().group(f.actor) != group) {
                 reply(&mut io, &f, Kind::Stale)?;
                 continue;
@@ -186,7 +196,7 @@ fn flights(
                 reply(&mut io, &f, Kind::Full)?;
                 continue;
             }
-            let permit = match credits.acquire(f.epoch, 8, None) {
+            let permit = match credits.acquire(f.epoch, f.payload.len(), None) {
                 Ok(p) => p,
                 Err(e) => {
                     reply(&mut io, &f, if e == Error::Stale { Kind::Stale } else { Kind::Full })?;
@@ -196,8 +206,7 @@ fn flights(
             let (sender, rx) = mpsc::sync_channel(1);
             // The committed transition is identical to the sequential schema.
             let mut command = f.clone();
-            command.schema = 3;
-            f.payload.clear();
+            command.schema = if schema == 6 { 5 } else { 3 };
             match tx.try_send(Event::Request(command, sender, permit, r.deadline_ms)) {
                 Ok(()) => pending.push((f, rx)),
                 Err(mpsc::TrySendError::Full(_)) => reply(&mut io, &f, Kind::Full)?,

@@ -299,9 +299,25 @@ After upgrading all paired voters and clients together, use PairedProxy::send
 for Fold IDs 264 through 279. These new IDs start at generation 1 on the group
 selected by parity. Existing keys and one-way split deployments retain their original
 protocol. Schema 5 uses a 16-byte payload containing the value and generation
-as big-endian u64 words. Each delivery resolves the active leader and opens
-a fresh session. Keep one outstanding sequence per actor and retry identical
-inputs after uncertain responses. Batch sends remain limited to older keys.
+as big-endian u64 words. Use send_roaming for the original single-delivery
+schema 5 path. Upgrade voters before using the new send or send_mobile_batch
+path for roaming actors. Both use schema 6 without silent downgrade.
+
+A schema 6 flight contains a one-byte count and 1–16 distinct actor requests
+with the same payload as schema 5. The receiver checks all framing and
+identities before submitting any request. Each reply prefixes the ordinary
+empty receipt frame with the eight-byte big-endian generation. Each actor is
+charged 16 bytes against the shared admission budget. Only Processed confirms
+application or an identical replay. Keep one outstanding sequence per actor
+and retry identical inputs after uncertain responses.
+
+PairedProxy caches 16 routes and up to one authenticated session per group.
+Both sides can progress concurrently. On a cache miss the Proxy probes
+up to ten voters concurrently with a 350 ms per-operation timeout. Results retain input order. A stale
+route invalidates the hint and the affected session. All retries use the
+original delivery identities and absolute deadline. Socket timeouts may
+extend wall-clock return beyond the retry budget. The call is not atomic
+across actors. mobile_stats reports refreshes, opened sessions and flights.
 
 Monitor words 12 through 43 (zero-based) are generation and value pairs in ID
 order. Inactive slots report zeros. Operator role 8 sends zero, ASCII ATTOMOV2,
