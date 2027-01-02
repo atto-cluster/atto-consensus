@@ -328,3 +328,70 @@ The frozen replica retains its image for recovery. ATTOROM1 checkpoints
 wrap the prior state with side-bound actor records and an outer checksum.
 Do not downgrade or independently restore stores after enabling these keys.
 Transfers are operator-triggered. No automatic balancing policy is enabled.
+
+
+## Canonical identity service
+
+Run `atto-quorum ID --keyed=G` from a separate writable directory per
+voter. G is zero-based. IDs are 1 through 5 within each group. The native
+executable is also the image entry point. Deploy two to four independent
+groups with a fixed membership, scope and key inventory. Start with empty
+storage. Never reuse, roll back, or independently replace a voter database.
+
+Each directory contains the same public inventory.
+
+* `domain` is four LF-terminated lines. Write the group count in decimal,
+  tenant name, namespace, and actor type. The last line ends with LF.
+* Supply `ca.der`, `client.der` and `operator.der`. Under each
+  `g0`, `g1` and subsequent group directory, supply `peers` with five
+  addresses in slot order and the five unique leaves `1.der` to `5.der`.
+  Voter DNS names are `voter-1.test` through `voter-5.test`.
+* Give each voter only its own PKCS#8 `key.der`. The application host
+  receives `client.key.der`. The placement controller receives
+  `operator.key.der`. Keep the CA private key offline.
+
+All participants compare a digest of the inventory and scope on every
+mTLS connection. Peer addresses may change. Store layout, role inventory
+and group bindings are durable. Pin rotation and membership changes
+require a separate coordinated procedure. This assumes trusted voters
+that can crash and recover. A compromised source voter can impersonate
+a committed export. No Byzantine quorum certificate is provided.
+
+The std host validates the full OAID encoding against the configured scope.
+Placement uses the existing 4096-shard projection followed by group modulo.
+The full canonical identity remains the key throughout dispatch and replay.
+The first committed delivery registers an actor at its home group. Each
+home gets eight slots across all destinations. Frozen records reserve their
+slots, with no eviction or reuse. The built-in guest is the static
+`guests/fold.atto` reducer. It has no network, discovery or disk capability.
+
+Use `oaid_client::Proxy::open` and serialize calls per actor, starting at
+sequence 1. As in atto-common-source stdlib/core/distributed/delivery.atto,
+positive signed 64-bit IDs may skip refused numbers. An operation older
+than the saved reply cannot run again and its result is uncertain.
+Reuse exactly the same sequence and value after a lost reply. This version
+has one durable sequencer per identity. Persist its high-water mark across
+restarts. It does not support resetting IDs in a new sender session.
+Only the most recent receipt is replayable. An expired deadline stops
+new proposals. A proposal already admitted can still commit. Locate is
+a routing hint and can lag. Only committed effects earn Processed.
+The service limits sessions, queued events, outstanding proposals and
+snapshot bytes. OS, DNS and socket timeouts can extend caller wall time.
+
+An operator may freeze a single route or call `rebalance` once per complete
+trusted load snapshot. The latter selects a strict peak-load improvement
+subject to age, gain, in-flight work and cooldown. Use comparable timestamps
+in milliseconds. Refresh the sample after each move. There is no background
+metrics collector. Commit of a freeze revokes the previous generation.
+Only its designated group may install the exact state, sequence and last
+input. A crash or partition between commits pauses that actor. The source
+reconstructs its transfer work from the durable prefix. There is no timeout
+that independently grants ownership. Wait for the new generation before
+requesting another move.
+
+Run `cargo test --test keyed -- --nocapture` for three groups, 15 voters,
+an offline target, cold source restart, round trip through both other groups,
+denial checks, duplicate recovery and registration limits. The live workflow
+repeats it inside OCI and in a mixed environment. The 64-request latency
+sample includes local Raft persistence and checkpointing. It is a diagnostic
+for this CI host and does not estimate geographic latency.

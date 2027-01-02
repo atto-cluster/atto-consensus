@@ -5,9 +5,12 @@ edition = "2021"
 publish = false
 
 [dependencies]
+wire-key = { package = "atto-wire", git = "https://github.com/atto-cluster/atto-wire.git", rev = "de5fb77dd5207945e8dc702d1dec3864d5d2d902" }
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 atto-discovery = { git = "https://github.com/atto-cluster/atto-discovery.git", rev = "916f2c783e5aca4b502cc3dab85a383f89a38ea9" }
 atto-node = { git = "https://github.com/atto-cluster/atto-node.git", rev = "3759961b33cfb6eeb560bdfe2cca6db9fe5ef972" }
-atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "97e6c8f0e34c5777b2de2b34d053ca2af857ae5e" }
+atto-registry = { git = "https://github.com/atto-cluster/atto-registry.git", rev = "b544c065c07f5a13ac1d293e42d25612c44cbde7" }
 crc32fast = "1.4"
 # Transport's existing v1 Proxy exposes this revision in its return type.
 wire-legacy = { package = "atto-wire", git = "https://github.com/atto-cluster/atto-wire.git", rev = "aab6ab0dd1571da40d1ad1b95183947416786fa3" }
