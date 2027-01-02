@@ -149,6 +149,22 @@ fn paired_groups_move_and_recover_independently() {
     // Even with the right server CA a client from the other domain cannot
     // obtain the monitor response.
     let mut route = proxy.send_roaming(264,1,11,budget).unwrap();
+    let deliveries: Vec<_> = (264..280).rev().map(|key| (key,1,11)).collect();
+    assert!(proxy.send_mobile_batch(&[(264,1,11),(264,1,12)],budget).is_err());
+    assert!(proxy.send_mobile_batch(&[(263,1,11)],budget).is_err());
+    assert_eq!(proxy.mobile_stats(),Default::default());
+    let first = proxy.send_mobile_batch(&deliveries,budget).unwrap();
+    for (receipt,item) in first.iter().zip(&deliveries) {
+        let r = receipt.as_ref().unwrap();
+        assert_eq!((r.side,r.generation),((item.0%2) as u16,1));
+    }
+    let before = proxy.mobile_stats();
+    assert_eq!(proxy.send_mobile_batch(&deliveries,budget).unwrap(), first);
+    let after = proxy.mobile_stats();
+    assert_eq!(after.refreshes,before.refreshes);
+    assert_eq!(after.sessions,before.sessions);
+    assert_eq!(after.flights,before.flights+2);
+    println!("generation_batch: 16 actors, warm replay on two sessions, {after:?}");
     for (seq,value) in [(2,3),(3,7),(4,2),(5,1)] {
         let previous = route;
         let src = [&a,&b][route.side as usize];
@@ -160,7 +176,11 @@ fn paired_groups_move_and_recover_independently() {
             assert_eq!(proxy.send_at_generation(stale,264,seq,99,u64::MAX), Ok(Receipt::Stale));
             assert!(![&a,&b][route.side as usize].move_key(stale,264));
         }
-        proxy.send(264,seq,value,budget).unwrap();
+        // The cache still points at the pre-move owner. Preserve successes
+        // from both groups while retrying only the stale entry.
+        let applied = proxy.send_mobile_batch(&[(265,seq,1),(264,seq,value),(266,seq,2)],budget).unwrap();
+        assert_eq!(applied[1],Ok(route));
+        for i in [0,2] { assert_eq!(applied[i].as_ref().unwrap().generation,1); }
     }
     let check_roam = |expected| wait("roaming actor convergence", || {
         (0..5).all(|i| a.roam_status(i) == Some((5,expected)) &&
@@ -432,7 +452,9 @@ fn disjoint_groups() {
     drop(dst);
     let _dst = start_group(1);
     let mut fresh = new_proxy();
-    fresh.send(264,3,7,budget).unwrap();
+    let partial = fresh.send_mobile_batch(&[(264,3,7),(268,1,17)],Duration::from_secs(3)).unwrap();
+    assert_eq!(partial[0].as_ref().unwrap().generation,4);
+    assert_eq!(partial[1],Err(atto_transport::proxy::Failure::Unavailable));
     fresh.send(264,4,2,budget).unwrap();
     wait("generation survives cold destination", || {
         (0..5).all(|i| target.roam_status(i) == Some((4,116))).then_some(())

@@ -175,9 +175,13 @@ impl ActorProxy {
     }
 }
 
+#[path = "mobile_client.rs"]
+mod mobile_client;
+pub use mobile_client::MobileStats;
+
 /// Stable actor addressing for the two independently elected groups.
-/// Each group has its own session, retry state and term high-water mark.
 pub struct PairedProxy {
+    mobile: mobile_client::Pool,
     routes: [ActorProxy; 2],
     moved: [u64; 2],
 }
@@ -185,14 +189,15 @@ pub struct PairedProxy {
 impl PairedProxy {
     pub fn new(mut routes: [ActorProxy; 2]) -> Self {
         routes[0].3 = Some((routes[1].0.peers, copy_identity(&routes[1].0.monitor)));
-        Self { routes, moved: [0;2] }
+        Self { routes, moved: [0;2], mobile: Default::default() }
     }
 
     pub fn send(&mut self, actor: u64, seq: u64, value: u64, budget: Duration)
         -> Result<(u64, u64), Failure>
     {
         if (264..280).contains(&actor) {
-            return self.send_roaming(actor, seq, value, budget).map(|r| (r.owner,r.term));
+            return self.send_mobile_batch(&[(actor, seq, value)], budget)?
+                .pop().ok_or(Failure::Uncertain)?.map(|r| (r.owner,r.term));
         }
         if mobile(actor) {
             return self.send_batch(&[(actor, seq, value)], budget)?.pop().ok_or(Failure::Uncertain)?;
@@ -402,25 +407,7 @@ pub struct MobileRoute {
 impl PairedProxy {
     pub fn mobile_route(&self, actor: u64) -> Option<MobileRoute> {
         if !(264..280).contains(&actor) { return None; }
-        let mut best: Option<MobileRoute> = None;
-        for (side, proxy) in self.routes.iter().enumerate() {
-            for (slot, addr) in proxy.0.peers.iter().enumerate() {
-                let owner = slot as u64 + 1;
-                let m = &proxy.0.monitor;
-                let Ok(mut io) = connect(*addr,format!("voter-{owner}.test"),
-                    m.ca.clone(),m.leaf.clone(),m.key.clone()) else { continue };
-                let mut data = [0u8;352];
-                if io.read_exact(&mut data).is_err() { continue; }
-                let word = |i: usize| u64::from_be_bytes(data[8*i..8*i+8].try_into().unwrap());
-                if word(0) != 1 { continue; }
-                let term = word(1);
-                let generation = word(12 + (actor as usize-264)*2);
-                if generation > 0 && best.is_none_or(|r| (generation,term) > (r.generation,r.term)) {
-                    best = Some(MobileRoute {side:side as u16,owner,term,generation});
-                }
-            }
-        }
-        best
+        mobile_client::discover(&self.routes, Instant::now(), Duration::MAX)[actor as usize - 264]
     }
 
     pub fn send_at_generation(&self, r: MobileRoute, actor: u64, sequence: u64,
