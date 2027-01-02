@@ -49,8 +49,8 @@ impl Voter {
     /// of both groups. Addresses may change, identities may not.
     pub fn open_split(id: u64, path: &Path, validator: Option<Validator>, group: u16,
                       pins: &[Vec<u8>]) -> Result<Self> {
-        // Two CAs, two sets of eight roles and five dedicated export readers.
-        if pins.len() != 23 || pins.iter().enumerate().any(|(i, p)|
+        // Two CAs, two sets of eight roles and five or ten export readers.
+        if !matches!(pins.len(), 23 | 28) || pins.iter().enumerate().any(|(i, p)|
             p.is_empty() || p.len() > 16384 || pins[..i].contains(p)) {
             return Err("invalid split identity set".into());
         }
@@ -358,6 +358,14 @@ fn split_store_rejects_rebinding_and_mode_changes() {
     assert!(Voter::open_split(1, &file, None, 0, &pins).is_err());
     pins.swap(1, 2);
     drop(Voter::open_split(1, &file, None, 0, &pins).unwrap());
+    let mut both = pins.clone();
+    both.extend((23u8..28).map(|n| vec![n]));
+    assert!(Voter::open_split(1, &file, None, 0, &both).is_err());
+    let fresh = root.path().join("mobile.db");
+    drop(Voter::open_split(1, &fresh, None, 0, &both).unwrap());
+    assert!(Voter::open_split(1, &fresh, None, 0, &pins).is_err());
+    both.swap(23,27);
+    assert!(Voter::open_split(1, &fresh, None, 0, &both).is_err());
     pins[22] = pins[0].clone();
     assert!(Voter::open_split(1, &file, None, 0, &pins).is_err());
 }

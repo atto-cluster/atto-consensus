@@ -256,15 +256,16 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
     let split_config = if split_mode {
         Some(split::Config::read(dir, group.ok_or("missing group")?)?)
     } else { None };
+    let exchange = if split_config.as_ref().is_some_and(split::Config::roaming) {
+        Some(Exchange::default())
+    } else { exchange };
     let mut pins: Vec<_> = certs
         .iter()
         .enumerate()
         .map(|(i, c)| (i as u64 + 1, c.clone()))
         .collect();
     if let Some(cfg) = &split_config {
-        if group == Some(0) {
-            pins.extend(cfg.pins[18..].iter().enumerate().map(|(i, c)| (9+i as u64, c.clone())));
-        }
+        pins.extend(cfg.readers().iter().enumerate().map(|(i, c)| (9+i as u64, c.clone())));
     }
     let tls = Arc::new(
         Listener::with_peers(ca.clone(), cert.clone(), key.clone(), pins)
@@ -274,7 +275,7 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
     let mut v = if let Some(cfg) = split_config {
         let voter = Voter::open_split(id, &dir.join("raft.db"), Some(Counter::valid),
             group.ok_or("missing group")?, &cfg.pins)?;
-        cfg.pull(id as usize, bridge.clone());
+        cfg.pull(id as usize, bridge.clone(), exchange.clone());
         voter
     } else { Voter::open_scoped(id, &dir.join("raft.db"), Some(Counter::valid), group)? };
     let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
@@ -304,6 +305,7 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
     let grants = Arc::new(Grants::default());
     let sessions = grants.clone();
     let exports = bridge.clone();
+    let frozen = exchange.clone();
     thread::spawn(move || {
         let mut tasks: Vec<thread::JoinHandle<()>> = vec![];
         for sock in socket.incoming().flatten() {
@@ -314,10 +316,13 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
             let (tls, tx, pool) = (tls.clone(), tx.clone(), pool.clone());
             let sessions = sessions.clone();
             let exports = exports.clone();
+            let frozen = frozen.clone();
             tasks.push(thread::spawn(move || {
                 if let Ok((peer, stream)) = tls.identify(sock) {
                     if (9..=13).contains(&peer) {
-                        if split_mode && group == Some(0) { let _ = split::serve(stream, &exports); }
+                        if let (true,Some(side)) = (split_mode,group) {
+                            let _ = split::serve(stream, &exports, side, frozen.as_ref());
+                        }
                     } else if peer != id {
                         let _ = handle(group, id, sessions, pool, peer, stream, tx);
                     }
