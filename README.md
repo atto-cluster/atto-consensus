@@ -274,11 +274,30 @@ simulated messages. Power losses during a change are tested in
 [atto-eventlog.rs](https://github.com/atto-open-infra/atto-eventlog.rs). Separate
 machines are not tested.
 
-### Repeated moves on paired voters
+### Repeated moves between independent groups
+
+For new split stores only, provision five additional distinct export-only client
+certificates issued by the destination CA. Copy their public parts into
+`reverse/1.der` through `reverse/5.der` on all ten voters. Only source voter i
+gets private key i as `reverse.key.der`. Also set `remote/peers` on the source
+to the five destination endpoints in slot order. Every database pins the full
+ordered set of 28 public identities. Existing 23-identity databases stay
+one-way and refuse rebinding. Never discard a database to change this mode.
+
+Each voter pulls over pinned mTLS. ATTOMOV3 carries 16 known generations in
+actor order as big-endian u64 words. A response is a zero u64 or one key,
+u32 size and frozen image. The reader verifies identity, side and frozen state
+before caching. Only local replay of a committed freeze can publish that
+side's image. The receiving Raft group checks the next generation and commits
+installation. If either side loses quorum, progress may wait for recovery.
+This assumes crash faults and intact durable stores. The two groups can run
+on different machines, though CI places the ten voters on one runner.
+
+### Repeated moves on paired and bidirectional split voters
 
 After upgrading all paired voters and clients together, use PairedProxy::send
 for Fold IDs 264 through 279. These new IDs start at generation 1 on the group
-selected by parity. Existing keys and split deployments retain their original
+selected by parity. Existing keys and one-way split deployments retain their original
 protocol. Schema 5 uses a 16-byte payload containing the value and generation
 as big-endian u64 words. Each delivery resolves the active leader and opens
 a fresh session. Keep one outstanding sequence per actor and retry identical

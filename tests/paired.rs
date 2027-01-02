@@ -24,7 +24,7 @@ impl Group {
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().unwrap();
         let ca = p.self_signed(&key).unwrap();
-        let ids: Vec<_> = (1..=if split && group == 0 { 13 } else { 8 }).map(|id| {
+        let ids: Vec<_> = (1..=if split { 13 } else { 8 }).map(|id| {
             let k = KeyPair::generate().unwrap();
             let name = format!("voter-{id}.test");
             let mut p = CertificateParams::new(vec![name.clone()]).unwrap();
@@ -363,7 +363,12 @@ fn disjoint_groups() {
             for j in 1..=5 {
                 fs::write(here.join(format!("readers/{j}.der")), &source.ids[7+j].0).unwrap();
             }
+            fs::create_dir(here.join("reverse")).unwrap();
+            for j in 1..=5 {
+                fs::write(here.join(format!("reverse/{j}.der")), &target.ids[7+j].0).unwrap();
+            }
             if side == 1 { fs::write(here.join("reader.key.der"), &source.ids[8+i].1).unwrap(); }
+            else { fs::write(here.join("reverse.key.der"), &target.ids[8+i].1).unwrap(); }
         }
     }
     drop(held);
@@ -385,15 +390,38 @@ fn disjoint_groups() {
     });
     agree(&source, 2, 16);
     agree(&target, 1, 4);
+    use atto_transport::pipeline::Kind;
+    let mut route = proxy.send_roaming(264,1,11,budget).unwrap();
+    for (seq,value) in [(2,3),(3,7)] {
+        let old = route;
+        assert!([&source,&target][old.side as usize].move_key(old,264));
+        route = wait("independent group install", || proxy.mobile_route(264)
+            .filter(|r| r.generation == old.generation+1 && r.side != old.side));
+        assert_eq!(proxy.send_at_generation(old,264,seq,99,u64::MAX), Ok(Kind::Stale));
+        proxy.send(264,seq,value,budget).unwrap();
+    }
+    let verify_mobile = |generation, state| wait("independent move replicated", || {
+        (0..5).all(|i| source.roam_status(i) == Some((generation,state)) &&
+            target.roam_status(i) == Some((0,0))).then_some(())
+    });
+    verify_mobile(3,57);
+    println!("independent move: 264 crossed both ways, two stale writes rejected, state 57");
     // No destination quorum exists at the time of either source barrier.
     drop(dst);
     assert!(source.freeze(leader, term, 8));
     assert!(source.freeze(leader, term, 262));
     agree(&source, 0, 0);
+    assert!(source.move_key(route,264));
+    wait("irreversible freeze with destination offline", || {
+        (0..5).all(|i| source.roam_status(i) == Some((0,0))).then_some(())
+    });
     drop(src);
     let src = start_group(0);
     let dst = start_group(1);
     agree(&target, 3, 20);
+    wait("frozen export reconstructed after restart", || {
+        (0..5).all(|i| target.roam_status(i) == Some((4,57))).then_some(())
+    });
     drop(src);
     let batch = proxy.send_batch(&[(8,1,11), (9,2,3), (262,2,1), (10,1,99)], Duration::from_secs(15)).unwrap();
     assert_eq!(batch.len(), 4);
@@ -404,6 +432,12 @@ fn disjoint_groups() {
     drop(dst);
     let _dst = start_group(1);
     let mut fresh = new_proxy();
+    fresh.send(264,3,7,budget).unwrap();
+    fresh.send(264,4,2,budget).unwrap();
+    wait("generation survives cold destination", || {
+        (0..5).all(|i| target.roam_status(i) == Some((4,116))).then_some(())
+    });
+    println!("independent move: generation 4, cold destination, duplicate replay, state 116");
     fresh.send(8, 1, 11, budget).unwrap();
     fresh.send(8, 2, 3, budget).unwrap();
     fresh.send(262, 2, 1, budget).unwrap();
