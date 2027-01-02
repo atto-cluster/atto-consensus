@@ -1,7 +1,7 @@
 //! Bounded roaming client. Monitor snapshots are placement hints only.
 //! The leader validates the generation again at replicated apply.
 use super::{copy_identity, ActorProxy, Delivery, Failure, MobileRoute, PairedProxy, Receipt};
-use atto_transport::{connect, pipeline::MobilePipeline, proxy::Identity};
+use atto_transport::{connect_with_timeout, pipeline::MobilePipeline, proxy::Identity};
 use std::{io::Read, net::SocketAddr, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,50 +27,56 @@ struct Side {
 
 type Work = (usize, Delivery, MobileRoute);
 
-fn scan(peers: &[SocketAddr;5], m: &Identity, side: u16, start: Instant, budget: Duration)
-    -> [Option<MobileRoute>;16]
+fn observe(addr: SocketAddr, owner: u64, m: &Identity, start: Instant, budget: Duration)
+    -> Option<[u8;352]>
 {
-    let mut best = [None;16];
-    let mut latest = 0;
-    for (slot, addr) in peers.iter().enumerate() {
-        if start.elapsed() >= budget { break; }
-        let owner = slot as u64 + 1;
-        let Ok(mut io) = connect(*addr,format!("voter-{owner}.test"),
-            m.ca.clone(),m.leaf.clone(),m.key.clone()) else { continue };
-        let mut data = [0u8;352];
-        if io.read_exact(&mut data).is_err() { continue; }
-        let word = |i: usize| u64::from_be_bytes(data[8*i..8*i+8].try_into().unwrap());
-        let term = word(1);
-        if word(0) != 1 || term <= latest { continue; }
-        latest = term;
-        for (i, route) in best.iter_mut().enumerate() {
-            let generation = word(12 + i*2);
-            *route = (generation > 0 && ((i as u16 & 1) ^ ((generation-1) & 1) as u16) == side)
-                .then_some(MobileRoute {side,owner,term,generation});
-        }
-    }
-    best
+    let timeout = budget.saturating_sub(start.elapsed()).min(Duration::from_millis(350));
+    if timeout.is_zero() { return None; }
+    let mut io = connect_with_timeout(addr,format!("voter-{owner}.test"),
+        m.ca.clone(),m.leaf.clone(),m.key.clone(),timeout).ok()?;
+    let mut data = [0u8;352];
+    io.read_exact(&mut data).ok()?;
+    Some(data)
 }
 
 pub(super) fn discover(routes: &[ActorProxy;2], start: Instant, budget: Duration)
     -> [Option<MobileRoute>;16]
 {
-    let a = &routes[0].0;
-    let b = &routes[1].0;
+    // Probe one snapshot per voter in parallel. Never multiply an unreachable
+    // group's TCP timeout by five, or perform a separate scan per key.
     thread::scope(|scope| {
-        let left = thread::Builder::new().spawn_scoped(scope,
-            || scan(&a.peers,&a.monitor,0,start,budget));
-        let mut hints = scan(&b.peers,&b.monitor,1,start,budget);
-        let first = match left {
-            Ok(t) => t.join().unwrap_or_default(),
-            Err(_) => scan(&a.peers,&a.monitor,0,start,budget),
-        };
-        for (i, route) in first.into_iter().enumerate() {
-            if route.map(|r| r.generation) > hints[i].map(|r| r.generation) {
-                hints[i] = route;
+        let mut tasks = Vec::with_capacity(10);
+        for (side, proxy) in routes.iter().enumerate() {
+            for (slot, &addr) in proxy.0.peers.iter().enumerate() {
+                let owner = slot as u64 + 1;
+                let m = &proxy.0.monitor;
+                if let Ok(task) = thread::Builder::new().spawn_scoped(scope, move ||
+                    observe(addr,owner,m,start,budget)) {
+                    tasks.push((side,owner,task));
+                }
             }
         }
-        hints
+        let mut latest = [0;2];
+        let mut hints = [[None;16];2];
+        for (side,owner,task) in tasks {
+            let Ok(Some(data)) = task.join() else { continue };
+            let word = |i: usize| u64::from_be_bytes(data[8*i..8*i+8].try_into().unwrap());
+            let term = word(1);
+            if word(0) != 1 || term <= latest[side] { continue; }
+            latest[side] = term;
+            for (i, route) in hints[side].iter_mut().enumerate() {
+                let generation = word(12 + i*2);
+                *route = (generation > 0 && ((i & 1) ^ ((generation-1) & 1) as usize) == side)
+                    .then_some(MobileRoute { side:side as u16,owner,term,generation });
+            }
+        }
+        let [left,mut right] = hints;
+        for (i, route) in left.into_iter().enumerate() {
+            if route.map(|r| r.generation) > right[i].map(|r| r.generation) {
+                right[i] = route;
+            }
+        }
+        right
     })
 }
 
@@ -123,6 +129,7 @@ impl PairedProxy {
         let deadline = u64::try_from(end.duration_since(UNIX_EPOCH)
             .map_err(|_| Failure::Invalid)?.as_millis()).map_err(|_| Failure::Invalid)?;
         let mut results: Vec<_> = items.iter().map(|_| Err(Failure::Unavailable)).collect();
+        let mut delay = Duration::from_millis(25);
         while start.elapsed() < budget && results.iter().any(Result::is_err) {
             if items.iter().enumerate().any(|(i,x)| results[i].is_err() &&
                 self.mobile.hints[x.0 as usize-264].is_none()) {
@@ -169,7 +176,8 @@ impl PairedProxy {
                 }
             }
             if results.iter().any(Result::is_err) {
-                thread::sleep(Duration::from_millis(25).min(budget.saturating_sub(start.elapsed())));
+                thread::sleep(delay.min(budget.saturating_sub(start.elapsed())));
+                delay = (delay * 2).min(Duration::from_millis(250));
             }
         }
         Ok(results)

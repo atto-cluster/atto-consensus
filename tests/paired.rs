@@ -452,6 +452,12 @@ fn disjoint_groups() {
     drop(dst);
     let _dst = start_group(1);
     let mut fresh = new_proxy();
+    // Measure the delivery budget after cold startup and leader election.
+    // The fresh Proxy still has no route or connection to either group.
+    wait("cold destination elected after restart", || {
+        (0..5).any(|i| target.status(i).is_some_and(|s| s[0] == 1 && s[1] != 0)).then_some(())
+    });
+    assert_eq!(fresh.mobile_stats(),Default::default());
     let partial = fresh.send_mobile_batch(&[(264,3,7),(268,1,17)],Duration::from_secs(3)).unwrap();
     assert_eq!(partial[0].as_ref().unwrap().generation,4);
     assert_eq!(partial[1],Err(atto_transport::proxy::Failure::Unavailable));

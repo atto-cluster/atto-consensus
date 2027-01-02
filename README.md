@@ -312,7 +312,8 @@ application or an identical replay. Keep one outstanding sequence per actor
 and retry identical inputs after uncertain responses.
 
 PairedProxy caches 16 routes and up to one authenticated session per group.
-Both sides can progress concurrently. Results retain input order. A stale
+Both sides can progress concurrently. On a cache miss the Proxy probes
+up to ten voters concurrently with a 350 ms per-operation timeout. Results retain input order. A stale
 route invalidates the hint and the affected session. All retries use the
 original delivery identities and absolute deadline. Socket timeouts may
 extend wall-clock return beyond the retry budget. The call is not atomic
