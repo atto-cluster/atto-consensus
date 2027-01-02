@@ -360,13 +360,18 @@ a committed export. No Byzantine quorum certificate is provided.
 The std host validates the full OAID encoding against the configured scope.
 Placement uses the existing 4096-shard projection followed by group modulo.
 The full canonical identity remains the key throughout dispatch and replay.
-The first committed sequence 1 registers an actor at its home group. Each
+The first committed delivery registers an actor at its home group. Each
 home gets eight slots across all destinations. Frozen records reserve their
 slots, with no eviction or reuse. The built-in guest is the static
 `guests/fold.atto` reducer. It has no network, discovery or disk capability.
 
 Use `oaid_client::Proxy::open` and serialize calls per actor, starting at
-sequence 1. Reuse exactly the same sequence and value after a lost reply.
+sequence 1. As in atto-common-source stdlib/core/distributed/delivery.atto,
+positive signed 64-bit IDs may skip refused numbers. An operation older
+than the saved reply cannot run again and its result is uncertain.
+Reuse exactly the same sequence and value after a lost reply. This version
+has one durable sequencer per identity. Persist its high-water mark across
+restarts. It does not support resetting IDs in a new sender session.
 Only the most recent receipt is replayable. An expired deadline stops
 new proposals. A proposal already admitted can still commit. Locate is
 a routing hint and can lag. Only committed effects earn Processed.

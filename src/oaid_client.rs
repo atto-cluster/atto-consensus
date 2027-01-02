@@ -197,7 +197,7 @@ impl Proxy {
     }
 
     pub fn send(&mut self,key:&[u8],sequence:u64,value:u64,budget:Duration)->Result<Reply,Failure> {
-        if sequence==0 || self.sessions.cluster.domain.home(key).is_none() {return Err(Failure::Invalid);}
+        if sequence==0 || sequence>i64::MAX as u64 || self.sessions.cluster.domain.home(key).is_none() {return Err(Failure::Invalid);}
         let start=Instant::now();
         let deadline=now().checked_add(u64::try_from(budget.as_millis()).map_err(|_|Failure::Invalid)?)
             .ok_or(Failure::Invalid)?;
@@ -211,6 +211,10 @@ impl Proxy {
                         self.cache.insert(key.to_vec(),r);
                         return Ok(reply);
                     }
+                    // A later delivery has superseded the only saved response.
+                    // Nothing establishes whether this older operation ran.
+                    Ok(reply) if reply.status==Status::Stale && reply.sequence>sequence &&
+                        reply.generation==r.generation=>return Err(Failure::Uncertain),
                     Ok(reply) if reply.status==Status::Rejected=>{
                         return Err(if uncertain {Failure::Uncertain} else {Failure::Invalid});
                     }

@@ -118,7 +118,7 @@ impl Book {
     fn transition(&mut self,c:&Call,term:u64)->Status {
         use Status::*;
         let Some(home)=self.domain.home(&c.key) else {return Rejected};
-        if term==0 || c.group!=self.group || c.other>=self.domain.groups ||
+        if term==0 || c.sequence>i64::MAX as u64 || c.group!=self.group || c.other>=self.domain.groups ||
             c.write(std::io::sink()).is_err() {return Rejected;}
         if c.op!=Op::Install && c.term!=term {return Stale;}
         let old=self.entries.get(&c.key).copied();
@@ -128,7 +128,6 @@ impl Book {
                 let r=match old {
                     Some(r) if r.owner==self.group && r.generation==c.generation=>r,
                     None if home==self.group && c.generation==1=>{
-                        if c.sequence!=1 {return Rejected;}
                         if !self.space(home) {return Busy;}
                         Record{owner:self.group,generation:1,sequence:0,value:0,state:0}
                     }
@@ -137,7 +136,7 @@ impl Book {
                 if r.sequence==c.sequence {
                     return if r.value==c.value {Processed} else {Rejected};
                 }
-                if r.sequence.checked_add(1)!=Some(c.sequence) {return Rejected;}
+                if c.sequence<r.sequence {return Stale;}
                 let Some(bytes)=Reducer::<Fold>::receive(&r.state.to_be_bytes(),c.value)
                     else {return Rejected};
                 let Ok(bytes)=<[u8;8]>::try_from(bytes) else {return Rejected};
@@ -217,7 +216,7 @@ impl Book {
             }
             let r=Record{owner:take(&mut bytes,1)?[0],generation:number(&mut bytes)?,
                 sequence:number(&mut bytes)?,value:number(&mut bytes)?,state:number(&mut bytes)?};
-            if r.owner>=book.domain.groups || r.generation==0 || r.sequence==0 ||
+            if r.owner>=book.domain.groups || r.generation==0 || r.sequence==0 || r.sequence>i64::MAX as u64 ||
                 r.state>i64::MAX as u64 || r.value>r.state ||
                 (r.generation==1 && (r.owner!=group || group!=home)) {return None;}
             book.entries.insert(key.to_vec(),r);
@@ -236,6 +235,27 @@ mod tests {
         b.extend(n.to_be_bytes());
         b
     }
+    #[test]
+    fn canonical_delivery_skips_refused_numbers_but_never_reexecutes_a_passed_id() {
+        let d=Domain::parse(b"3\nt\nn\nf\n").unwrap();
+        let h=d.home(&key(7)).unwrap();
+        let mut book=Book::new(d,h).unwrap();
+        let mut c=Call{op:Op::Deliver,group:h,other:h,term:1,generation:1,sequence:1,value:u64::MAX,
+            state:0,deadline_ms:1,key:key(7)};
+        assert_eq!(book.apply(&c,1).status,Status::Rejected);
+        c.sequence=2;c.value=4;
+        assert_eq!(book.apply(&c,1).state,4);
+        c.sequence=7;c.value=3;
+        assert_eq!(book.apply(&c,1).state,11);
+        let before=book.image(9);
+        c.sequence=2;c.value=4;
+        let old=book.apply(&c,1);
+        assert_eq!((old.status,old.sequence),(Status::Stale,7));
+        c.sequence=u64::MAX;
+        assert_eq!(book.apply(&c,1).status,Status::Rejected);
+        assert_eq!(book.image(9),before);
+    }
+
     #[test]
     fn canonical_returns_preserve_fences_and_duplicate_result() {
         let d=Domain::parse(b"3\nt\nn\nf\n").unwrap();

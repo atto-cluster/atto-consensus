@@ -32,7 +32,7 @@ fn canonical_three_quorums_cold_transfer_duplicate_and_return() {
     assert!(admin.at(first,key,2,20,now()+2000).is_err());
     assert_eq!(app.send(key,1,11,BUDGET).unwrap().state,11);
     assert!(app.send(key,1,12,BUDGET).is_err());
-    assert!(app.send(key,3,12,BUDGET).is_err());
+    assert!(app.send(key,0,12,BUDGET).is_err());
 
     // Real persistent request/commit/receipt times, including two checkpoints.
     let before=app.opened();
@@ -82,6 +82,7 @@ fn canonical_three_quorums_cold_transfer_duplicate_and_return() {
 
     for k in &keys[2..PER_HOME] {assert_eq!(app.send(k,1,1,BUDGET).unwrap().state,1);}
     assert_eq!(app.at(Route{generation:1,..back},&keys[PER_HOME],1,1,now()+3000).unwrap().status,Status::Busy);
-    assert_eq!(app.send(key,5,1,BUDGET).unwrap().state,233);
+    assert_eq!(app.send(key,7,1,BUDGET).unwrap().state,233);
+    assert!(matches!(app.send(key,4,2,BUDGET),Err(atto_transport::proxy::Failure::Uncertain)));
     println!("canonical three groups verified groups=3 voters=15 generation=4 final=233");
 }
