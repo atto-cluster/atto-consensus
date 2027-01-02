@@ -38,7 +38,7 @@ fn listen(socket:TcpListener, tls:Listener, id:u64, group:u8, cluster:Cluster,
                     let allowed=match peer {
                         CLIENT=>matches!(call.op,Op::Locate|Op::Deliver),
                         8=>matches!(call.op,Op::Locate|Op::Freeze),
-                        9..=>call.op==Op::Install && u64::from(call.other)==(peer-9)/5,
+                        9.. =>call.op==Op::Install && u64::from(call.other)==(peer-9)/5,
                         _=>false,
                     };
                     if !allowed || call.group!=group || call.other>=c.domain.groups ||

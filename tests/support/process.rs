@@ -30,7 +30,7 @@ pub fn start(dir: &Path, id: usize, addr: SocketAddr, paired: bool) -> Node {
 pub fn spawn_voter(dir: &Path, id: usize, addr: SocketAddr, mode: Option<&str>) -> Node {
     let mut container = None;
     let mut cmd = if let Some(net) = std::env::var("ATTO_BRIDGE").ok().filter(|_| !native(id)) {
-        let name = format!("{net}-{id}{}", mode.filter(|s| *s != "--paired").unwrap_or(""));
+        let name = format!("{net}-{id}{}", mode.filter(|s| *s != "--paired").unwrap_or("").replace('=', "-"));
         let mut c = Command::new("docker");
         #[cfg(unix)]
         let user = {
