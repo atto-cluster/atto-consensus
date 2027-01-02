@@ -62,6 +62,14 @@ impl Voter {
         Self::open_bound(id, path, validator, Some(group), Some(binding), true)
     }
 
+    /// A canonical database cannot be reopened as numeric, paired or split.
+    pub fn open_keyed(id:u64,path:&Path,group:u8,fingerprint:[u8;32])->Result<Self> {
+        let mut binding=vec![group];
+        binding.extend(fingerprint);
+        Self::open_bound(id,path,Some(|index,data| oaid::Book::restore(index,data).is_some()),
+            None,Some(binding),true)
+    }
+
     fn open_bound(id: u64, path: &Path, validator: Option<Validator>, group: Option<u16>,
                   binding: Option<Vec<u8>>, fixed: bool) -> Result<Self> {
         if group.is_some_and(|g| g > 1) { return Err("unknown group".into()); }
@@ -83,6 +91,7 @@ impl Voter {
  CREATE TABLE IF NOT EXISTS log(idx INTEGER PRIMARY KEY,body BLOB NOT NULL);",
         )?;
         let required = match group {
+            None if binding.is_some() => "keyed:1".to_owned(),
             None => "single".to_owned(),
             Some(g) if binding.is_some() => format!("split:1:{g}"),
             Some(g) => format!("v1:4096:2:{g}"),
@@ -92,7 +101,7 @@ impl Voter {
             if saved != required && (fixed || saved != members::LAYOUT) { return Err("wrong durable shard".into()); }
         } else {
             let occupied: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local)", [], |r| r.get(0))?;
-            if occupied && group.is_some() { return Err("explicit migration required".into()); }
+            if occupied && (group.is_some() || binding.is_some()) { return Err("explicit migration required".into()); }
             let tx = db.unchecked_transaction()?;
             let first = members::FIRST.contains(&id);
             let layout = if first { required.as_str() } else { members::LAYOUT };
@@ -168,6 +177,7 @@ impl Voter {
             heard: Default::default(),
         })
     }
+    pub fn can_checkpoint(&self) -> bool { !self.failed && !self.node.has_ready() }
     pub fn term(&self) -> u64 {
         self.node.raft.term
     }
@@ -345,6 +355,19 @@ impl Voter {
 }
 
 pub mod client;
+pub mod oaid;
+pub mod oaid_client;
+
+#[test]
+fn canonical_store_binds_scope_and_group() {
+    let dir=tempfile::tempdir().unwrap();
+    let file=dir.path().join("raft.db");
+    drop(Voter::open_keyed(1,&file,0,[1;32]).unwrap());
+    assert!(Voter::open_keyed(1,&file,1,[1;32]).is_err());
+    assert!(Voter::open_keyed(1,&file,0,[2;32]).is_err());
+    assert!(Voter::open(1,&file).is_err());
+    drop(Voter::open_keyed(1,&file,0,[1;32]).unwrap());
+}
 
 #[test]
 fn split_store_rejects_rebinding_and_mode_changes() {

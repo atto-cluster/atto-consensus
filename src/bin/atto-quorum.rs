@@ -11,6 +11,8 @@ use counter::Counter;
 mod admission;
 #[path = "../split.rs"]
 mod split;
+#[path = "../keyed_run.rs"]
+mod keyed_run;
 use atto_messaging::credits::{Credits, Grants, Permit};
 use atto_consensus::{Message, Result, Voter};
 use atto_transport::{connect, Listener};
@@ -37,6 +39,7 @@ const CLIENT: u64 = 7;
 type Bridge = Arc<std::sync::Mutex<BTreeMap<u64, Vec<u8>>>>;
 type Exchange = Arc<std::sync::Mutex<BTreeMap<(u16,u64),(u64,Vec<u8>)>>>;
 enum Event {
+    Canonical(wire_key::keyed::Call,SyncSender<wire_key::keyed::Reply>),
     Move(u64,u64,u64,SyncSender<bool>),
     Freeze(u64, u64, SyncSender<bool>),
     Transfer(u64, u64, SyncSender<bool>),
@@ -112,7 +115,7 @@ fn exchange(io: &mut (impl Read + Write), packet: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
-fn link(to: u64, seed: atto_discovery::seeds::Seed, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin: Vec<u8>) -> Link {
+fn link(to: u64, seed: atto_discovery::seeds::Seed, ca: Vec<u8>, cert: Vec<u8>, key: Vec<u8>, pin: Vec<u8>, domain: Option<[u8;32]>) -> Link {
     let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(32);
     let snapshot = Arc::new(AtomicU8::new(0));
     let completion = snapshot.clone();
@@ -133,6 +136,12 @@ fn link(to: u64, seed: atto_discovery::seeds::Seed, ca: Vec<u8>, cert: Vec<u8>, 
                 .peer_certificates()
                 .and_then(|c| c.first())
                 .is_some_and(|leaf| leaf.as_ref() == pin.as_slice())
+        }).and_then(|mut stream| {
+            if let Some(tag)=domain {
+                stream.write_all(&tag).ok()?;
+                stream.flush().ok()?;
+            }
+            Some(stream)
         }));
         for (packet, transferring) in rx {
             let reused = session.is_some();
@@ -212,6 +221,8 @@ fn main() -> Result<()> {
         .ok_or("expected voter ID")?
         .parse()?;
     match std::env::args().nth(2).as_deref() {
+        Some(flag) if flag.starts_with("--keyed=") && std::env::args().len()==3 =>
+            keyed_run::run(id, flag[8..].parse()?),
         None => run(id, None, ".".as_ref(), Bridge::default(), false, None),
         Some(mode @ ("--source" | "--destination")) if std::env::args().len() == 3 => {
             let group = u16::from(mode == "--destination");
@@ -294,7 +305,7 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
                     ca.clone(),
                     cert.clone(),
                     key.clone(),
-                    certs[i].clone(),
+                    certs[i].clone(), None,
                 ),
             );
         }
@@ -424,6 +435,7 @@ fn run(id: u64, group: Option<u16>, dir: &std::path::Path, bridge: Bridge, split
             }
         }
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Event::Canonical(..)) => return Err("wrong protocol".into()),
             Ok(Event::Move(term,key,generation,reply)) => {
                 let mut ok = false;
                 if authorized && exchange.is_some() && v.term() == term &&
